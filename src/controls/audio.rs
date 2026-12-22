@@ -1,14 +1,80 @@
 //! Speaker volume, output device and microphone mute (Core Audio).
 
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eCommunications, eConsole, eRender,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, eCapture, eCommunications, eConsole,
+    eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::{Interface, PCWSTR, Result};
+
+static LAST_CHIME_MS: AtomicU64 = AtomicU64::new(0);
+/// Selected volume feedback sound: `0` = off, `1..=6` = embedded WAVs 1..=6.
+static VOLUME_SOUND: AtomicU8 = AtomicU8::new(1);
+const CHIME_THROTTLE_MS: u64 = 85;
+
+const VOL_SOUNDS: [&[u8]; 6] = [
+    include_bytes!("../../assets/sounds/vol_1.wav"),
+    include_bytes!("../../assets/sounds/vol_2.wav"),
+    include_bytes!("../../assets/sounds/vol_3.wav"),
+    include_bytes!("../../assets/sounds/vol_4.wav"),
+    include_bytes!("../../assets/sounds/vol_5.wav"),
+    include_bytes!("../../assets/sounds/vol_6.wav"),
+];
+
+fn parse_volume_sound(name: &str) -> u8 {
+    match name {
+        "off" => 0,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        "5" => 5,
+        "6" => 6,
+        _ => 1,
+    }
+}
+
+pub fn set_volume_sound(name: &str) {
+    VOLUME_SOUND.store(parse_volume_sound(name), Ordering::Relaxed);
+}
+
+fn play_wav_idx(idx: u8) {
+    if let Some(wav) = idx.checked_sub(1).and_then(|i| VOL_SOUNDS.get(usize::from(i))) {
+        unsafe {
+            let _ = PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+}
+
+/// Immediately previews a volume feedback sound choice from Settings.
+pub fn preview_volume_sound(name: &str) {
+    let idx = parse_volume_sound(name);
+    VOLUME_SOUND.store(idx, Ordering::Relaxed);
+    play_wav_idx(idx);
+}
+
+/// Plays the selected volume feedback sound, throttled to 85 ms so rapid
+/// wheel ticks, held keys, or slider drags stay crisp and responsive.
+pub fn play_volume_chime() {
+    let idx = VOLUME_SOUND.load(Ordering::Relaxed);
+    if idx == 0 {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    let last = LAST_CHIME_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < CHIME_THROTTLE_MS {
+        return;
+    }
+    if LAST_CHIME_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        play_wav_idx(idx);
+    }
+}
 
 use crate::i18n::tr;
 use crate::support::{Support, guard};

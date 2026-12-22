@@ -309,8 +309,35 @@ pub fn pages() -> Vec<Page> {
             colour: Rgba(0x7C, 0x5C, 0xF5, 0xFF),
             rows: vec![
                 row(k!("Volume"), "", toggle("popups", "volume", |c| c.popups.volume)),
+                row(
+                    if crate::i18n::current().locale().starts_with("zh") { "音量提示音" } else { "Volume sound" },
+                    if crate::i18n::current().locale().starts_with("zh") { "调节音量时的提示音色（点击可试听）" } else { "Feedback sound when adjusting volume (click to preview)" },
+                    Control::Choice {
+                        table: "popups",
+                        key: "volume_sound",
+                        options: &[
+                            ("off", k!("Off")),
+                            ("1", "1"),
+                            ("2", "2"),
+                            ("3", "3"),
+                            ("4", "4"),
+                            ("5", "5"),
+                            ("6", "6"),
+                        ],
+                        get: |c| match c.popups.volume_sound.as_str() {
+                            "off" => "off",
+                            "2" => "2",
+                            "3" => "3",
+                            "4" => "4",
+                            "5" => "5",
+                            "6" => "6",
+                            _ => "1",
+                        },
+                    },
+                ),
                 row(k!("Microphone mute"), "", toggle("popups", "mic", |c| c.popups.mic)),
                 row(k!("Caps Lock"), "", toggle("popups", "caps_lock", |c| c.popups.caps_lock)),
+                row("Num Lock", "", toggle("popups", "num_lock", |c| c.popups.num_lock)),
                 row(k!("Brightness"), "", toggle("popups", "brightness", |c| c.popups.brightness)),
                 row(k!("Bluetooth devices"), "", toggle("popups", "bluetooth", |c| c.popups.bluetooth)),
                 row(k!("Bluetooth devices disconnecting"), "", toggle("popups", "bluetooth_gone", |c| c.popups.bluetooth_gone)),
@@ -509,6 +536,11 @@ pub fn pages() -> Vec<Page> {
                 row(k!("Size"), k!("How thick the dock is"), slider("taskbar", "height", 32.0, 72.0, 2.0, "", |c| c.taskbar.height_dip())),
                 row(k!("Icon size"), k!("How large the app icons are"), slider("taskbar", "icons", 100.0, 150.0, 10.0, "%", |c| c.taskbar.icons.clamp(100.0, 150.0))),
                 row(k!("Gap from edge"), k!("Space between an island dock and the screen edge"), slider("taskbar", "gap", 0.0, 24.0, 1.0, "", |c| c.taskbar.gap.clamp(0.0, 24.0))),
+                row(
+                    if crate::i18n::current().locale().starts_with("zh") { "Dock 圆角" } else { "Corner radius" },
+                    if crate::i18n::current().locale().starts_with("zh") { "Dock 栏的外框圆角半径（0 为直角）" } else { "Outer corner radius of the dock (0 for square)" },
+                    slider("taskbar", "radius", 0.0, 28.0, 1.0, "", |c| c.taskbar.radius_dip()),
+                ),
             ],
         },
         Page {

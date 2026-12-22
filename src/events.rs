@@ -56,6 +56,7 @@ pub enum AppEvent {
     Volume { level: f32, muted: bool, popup: bool },
     MicMuted(bool),
     CapsLock(bool),
+    NumLock(bool),
     Brightness(u8),
     BluetoothConnected { name: String, battery: Option<u8> },
     /// A Bluetooth device that was connected went away (#74).
@@ -119,6 +120,8 @@ pub enum AppEvent {
     Identity(crate::setup::identity::Outcome),
     /// An app added, changed or removed a tray icon.
     TrayChanged,
+    /// Disk usage read asynchronously for the Widgets panel.
+    Drives(Vec<crate::widgets::drives::Drive>),
 }
 
 /// Cloneable, thread-safe handle for sending events to the UI thread.

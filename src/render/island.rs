@@ -19,8 +19,8 @@ use windows::Foundation::{IReference, TimeSpan, TypedEventHandler};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    AnimationIterationBehavior, CompositionBatchTypes, CompositionBrush, CompositionDrawingSurface, CompositionPropertySet, CompositionRoundedRectangleGeometry,
-    CompositionStretch, Compositor, ContainerVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
+    AnimationIterationBehavior, CompositionBatchTypes, CompositionBorderMode, CompositionBrush, CompositionDrawingSurface, CompositionPropertySet,
+    CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -30,7 +30,7 @@ use windows::core::{HSTRING, Interface, Result};
 use crate::config::{Backdrop, Rgba, Theme};
 use crate::events::WM_APP_ANIM_DONE;
 use crate::render::device::RenderDevice;
-use crate::render::shoulder::{Edge, Shoulders, body_clip};
+use crate::render::shoulder::{Edge, Shoulders};
 
 /// Spring feel: slightly under-damped, quick.
 const SPRING_DAMPING: f32 = 0.82;
@@ -51,6 +51,10 @@ pub struct IslandVisual {
     /// The thin scrollbar over a scrolling tab.
     bar: SpriteVisual,
     bar_geo: CompositionRoundedRectangleGeometry,
+    /// The active tab indicator dot, spring-animated by the compositor at native refresh rate.
+    tab_dot: SpriteVisual,
+    tab_dot_geo: CompositionRoundedRectangleGeometry,
+    tab_dot_on: bool,
     /// Whether the island is drawn (see `set_seen`).
     seen: bool,
     surface: CompositionDrawingSurface,
@@ -65,6 +69,12 @@ pub struct IslandVisual {
     /// `at`: where the content's corner is in the window. The content stays
     /// there while the island's offset springs.
     anchor: CompositionPropertySet,
+    /// Logical animated size/offset/radius; `island` snaps size and offset to
+    /// whole physical pixels so `Shoulders` and `geometry` always meet on an
+    /// exact pixel boundary with zero sub-pixel AA seam during animation.
+    motion: CompositionPropertySet,
+    /// Currently bound `(hang, shoulder_px)` expression on `geometry`.
+    clip_mode: Option<(Option<Edge>, f32)>,
     /// The content is drawn from the island's corner (see
     /// `content_from_island`), not the window's.
     content_from_island: bool,
@@ -166,9 +176,11 @@ impl IslandVisual {
 
         let root = c.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+        root.SetBorderMode(CompositionBorderMode::Soft)?;
         target.SetRoot(&root)?;
 
         let island = c.CreateContainerVisual()?;
+        island.SetBorderMode(CompositionBorderMode::Soft)?;
         let geometry = c.CreateRoundedRectangleGeometry()?;
         let clip = c.CreateGeometricClipWithGeometry(&geometry)?;
         island.SetClip(&clip)?;
@@ -177,8 +189,10 @@ impl IslandVisual {
         let full = Vector2 { x: 1.0, y: 1.0 };
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetRelativeSizeAdjustment(full)?;
+        backdrop.SetBorderMode(CompositionBorderMode::Soft)?;
         let tint = c.CreateSpriteVisual()?;
         tint.SetRelativeSizeAdjustment(full)?;
+        tint.SetBorderMode(CompositionBorderMode::Soft)?;
         let content = c.CreateSpriteVisual()?;
         let hl_layer = c.CreateContainerVisual()?;
         let hl = c.CreateSpriteVisual()?;
@@ -208,6 +222,14 @@ impl IslandVisual {
         follow_bar.SetReferenceParameter(&HSTRING::from("bar"), &bar)?;
         bar_geo.StartAnimation(&HSTRING::from("Size"), &follow_bar)?;
         bar_layer.Children()?.InsertAtTop(&bar)?;
+        let tab_dot = c.CreateSpriteVisual()?;
+        tab_dot.SetOpacity(0.0)?;
+        let tab_dot_geo = c.CreateRoundedRectangleGeometry()?;
+        tab_dot.SetClip(&c.CreateGeometricClipWithGeometry(&tab_dot_geo)?)?;
+        let follow_dot = c.CreateExpressionAnimationWithExpression(&HSTRING::from("dot.Size"))?;
+        follow_dot.SetReferenceParameter(&HSTRING::from("dot"), &tab_dot)?;
+        tab_dot_geo.StartAnimation(&HSTRING::from("Size"), &follow_dot)?;
+        bar_layer.Children()?.InsertAtTop(&tab_dot)?;
         kids.InsertAtTop(&bar_layer)?;
 
         let surface = dev.create_surface(1.0, 1.0)?;
@@ -219,6 +241,20 @@ impl IslandVisual {
 
         // Keep the content where the island is going while the island's
         // offset animates, so the clip reveals/hides it instead of sliding it.
+        let motion = c.CreatePropertySet()?;
+        motion.InsertVector2(&HSTRING::from("size"), Vector2::default())?;
+        motion.InsertVector3(&HSTRING::from("offset"), Vector3::default())?;
+        motion.InsertVector2(&HSTRING::from("radius"), Vector2::default())?;
+        let snap_size = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(Floor(m.size.X + 0.5), Floor(m.size.Y + 0.5))"))?;
+        snap_size.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
+        island.StartAnimation(&HSTRING::from("Size"), &snap_size)?;
+        let snap_off = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector3(Floor(m.offset.X + 0.5), Floor(m.offset.Y + 0.5), 0)"))?;
+        snap_off.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
+        island.StartAnimation(&HSTRING::from("Offset"), &snap_off)?;
+        let follow_r = c.CreateExpressionAnimationWithExpression(&HSTRING::from("m.radius"))?;
+        follow_r.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
+        geometry.StartAnimation(&HSTRING::from("CornerRadius"), &follow_r)?;
+
         let shoulders = Shoulders::new(c, &dev.d2d_factory, &root, &island)?;
         let anchor = c.CreatePropertySet()?;
         anchor.InsertVector3(&HSTRING::from("at"), Vector3::default())?;
@@ -242,6 +278,9 @@ impl IslandVisual {
             hl_on: false,
             bar,
             bar_geo,
+            tab_dot,
+            tab_dot_geo,
+            tab_dot_on: false,
             seen: true,
             surface,
             bars,
@@ -251,6 +290,8 @@ impl IslandVisual {
             dev_compositor: c.clone(),
             shoulders,
             anchor,
+            motion,
+            clip_mode: None,
             content_from_island: false,
             content_after: None,
             snap_content: false,
@@ -298,7 +339,8 @@ impl IslandVisual {
                 self.shoulders.set_brushes(&tint, None)?;
             }
             Backdrop::Glass => {
-                let back: CompositionBrush = c.CreateHostBackdropBrush()?.cast()?;
+                let is_light = (u16::from(t.tint.0) + u16::from(t.tint.1) + u16::from(t.tint.2)) > 384;
+                let back: CompositionBrush = super::acrylic::create_backdrop(c, is_light)?;
                 let tint: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
                 self.backdrop.SetBrush(&back)?;
                 self.tint.SetBrush(&tint)?;
@@ -341,12 +383,43 @@ impl IslandVisual {
     /// `shoulder` > 0, curved shoulders at both ends of the body there.
     /// With `animate`, the compositor springs to the new values and
     /// `WM_APP_ANIM_DONE` is posted when it settles.
+    /// Binds `geometry.Offset` and `geometry.Size` directly to the pixel-snapped
+    /// `island.Size` and `motion.radius` so the body clip stays locked to the
+    /// shoulder pieces on every frame with zero phase drift or sub-pixel seam.
+    fn bind_body_clip(&mut self, hang: Option<Edge>, sh: f32) -> Result<()> {
+        if self.clip_mode == Some((hang, sh)) {
+            return Ok(());
+        }
+        let (off_expr, size_expr) = match hang {
+            None => ("Vector2(s, 0)", "Vector2(Max(1.0, island.Size.X - 2.0 * s), Max(1.0, island.Size.Y))"),
+            Some(Edge::Top) => ("Vector2(s, -m.radius.Y)", "Vector2(Max(1.0, island.Size.X - 2.0 * s), Max(1.0, island.Size.Y + m.radius.Y))"),
+            Some(Edge::Bottom) => ("Vector2(s, 0)", "Vector2(Max(1.0, island.Size.X - 2.0 * s), Max(1.0, island.Size.Y + m.radius.Y))"),
+            Some(Edge::Left) => ("Vector2(-m.radius.X, s)", "Vector2(Max(1.0, island.Size.X + m.radius.X), Max(1.0, island.Size.Y - 2.0 * s))"),
+            Some(Edge::Right) => ("Vector2(0, s)", "Vector2(Max(1.0, island.Size.X + m.radius.X), Max(1.0, island.Size.Y - 2.0 * s))"),
+        };
+        let c = &self.dev_compositor;
+        let off = c.CreateExpressionAnimationWithExpression(&HSTRING::from(off_expr))?;
+        off.SetReferenceParameter(&HSTRING::from("m"), &self.motion)?;
+        off.SetScalarParameter(&HSTRING::from("s"), sh)?;
+        self.geometry.StartAnimation(&HSTRING::from("Offset"), &off)?;
+
+        let sz = c.CreateExpressionAnimationWithExpression(&HSTRING::from(size_expr))?;
+        sz.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+        sz.SetReferenceParameter(&HSTRING::from("m"), &self.motion)?;
+        sz.SetScalarParameter(&HSTRING::from("s"), sh)?;
+        self.geometry.StartAnimation(&HSTRING::from("Size"), &sz)?;
+
+        self.clip_mode = Some((hang, sh));
+        Ok(())
+    }
+
     pub fn set_shape(&mut self, size: Vector2, offset: Vector2, radius: f32, hang: Option<Edge>, shoulder: f32, animate: bool) -> Result<()> {
-        let r = Vector2 { x: radius, y: radius };
+        let rad = radius.round();
+        let r = Vector2 { x: rad, y: rad };
         let off3 = Vector3 { x: offset.x, y: offset.y, z: 0.0 };
-        let (geo_off, geo_size) = body_clip(hang, size, radius, shoulder);
-        let sh = if hang.is_some() { shoulder } else { 0.0 };
+        let sh = if hang.is_some() { shoulder.round() } else { 0.0 };
         self.shoulders.set_size(hang.unwrap_or(Edge::Top), sh)?;
+        self.bind_body_clip(hang, sh)?;
         let snap = std::mem::take(&mut self.snap_content);
         if self.content_from_island {
             let shrinks = animate && !snap && size.x * size.y < self.shape_size.x * self.shape_size.y;
@@ -360,24 +433,18 @@ impl IslandVisual {
         self.shape_size = size;
         let c = &self.dev_compositor;
         if !animate {
-            self.island.SetSize(size)?;
-            self.island.SetOffset(off3)?;
-            self.geometry.SetSize(geo_size)?;
-            self.geometry.SetOffset(geo_off)?;
-            self.geometry.SetCornerRadius(r)?;
-            self.island.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
-            self.island.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off3)?)?;
-            self.geometry.StartAnimation(&HSTRING::from("Size"), &at_once2(c, geo_size)?)?;
-            self.geometry.StartAnimation(&HSTRING::from("Offset"), &at_once2(c, geo_off)?)?;
-            return self.geometry.StartAnimation(&HSTRING::from("CornerRadius"), &at_once2(c, r)?);
+            self.motion.InsertVector2(&HSTRING::from("size"), size)?;
+            self.motion.InsertVector3(&HSTRING::from("offset"), off3)?;
+            self.motion.InsertVector2(&HSTRING::from("radius"), r)?;
+            self.motion.StartAnimation(&HSTRING::from("size"), &at_once2(c, size)?)?;
+            self.motion.StartAnimation(&HSTRING::from("offset"), &at_once3(c, off3)?)?;
+            return self.motion.StartAnimation(&HSTRING::from("radius"), &at_once2(c, r)?);
         }
 
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.island.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
-        self.island.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off3)?)?;
-        self.geometry.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, geo_size)?)?;
-        self.geometry.StartAnimation(&HSTRING::from("Offset"), &spring2(c, self.pace, geo_off)?)?;
-        self.geometry.StartAnimation(&HSTRING::from("CornerRadius"), &spring2(c, self.pace, r)?)?;
+        self.motion.StartAnimation(&HSTRING::from("size"), &spring2(c, self.pace, size)?)?;
+        self.motion.StartAnimation(&HSTRING::from("offset"), &spring3(c, self.pace, off3)?)?;
+        self.motion.StartAnimation(&HSTRING::from("radius"), &spring2(c, self.pace, r)?)?;
         batch.End()?;
 
         let hwnd = self.hwnd;
@@ -470,6 +537,35 @@ impl IslandVisual {
                 self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 1.0, fade_ms)?)?;
             }
             self.hl_on = true;
+        }
+        Ok(())
+    }
+
+    /// Moves the active tab indicator dot to `r` (physical px, from the content's
+    /// corner), springing smoothly via the compositor at native display refresh rate.
+    pub fn set_tab_dot(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba, animate: bool) -> Result<()> {
+        let c = &self.dev_compositor;
+        let Some(r) = r else {
+            if self.tab_dot_on {
+                self.tab_dot_on = false;
+                self.tab_dot.SetOpacity(0.0)?;
+            }
+            return Ok(());
+        };
+        self.tab_dot.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
+        self.tab_dot_geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+        let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
+        let size = Vector2 { x: r.w, y: r.h };
+        if self.tab_dot_on && animate {
+            self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off)?)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
+        } else {
+            self.tab_dot.SetOffset(off)?;
+            self.tab_dot.SetSize(size)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
+            self.tab_dot.SetOpacity(1.0)?;
+            self.tab_dot_on = true;
         }
         Ok(())
     }

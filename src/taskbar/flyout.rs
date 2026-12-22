@@ -66,6 +66,8 @@ pub enum FlyoutKind {
 pub enum MenuOf {
     /// Right click on the app with this group key.
     Task(String),
+    /// Secondary right-click submenu on the app row inside `Task`.
+    TaskApp(String),
     /// The apps that didn't fit.
     More,
     /// Right click on the dock itself.
@@ -74,6 +76,14 @@ pub enum MenuOf {
     Tray(TrayId),
     /// The keyboard languages.
     Lang,
+    /// Right click on the network status button.
+    Net,
+    /// Right click on the volume/speaker button.
+    Sound,
+    /// Right click on the battery button.
+    Battery,
+    /// Right click on the clock/date button.
+    Clock,
 }
 
 /// Whether a click should open `kind`, given when a flyout last closed.
@@ -247,17 +257,40 @@ fn register_class() {
     });
 }
 
+/// Places a secondary context menu right near the cursor `(cursor.left, cursor.top)`,
+/// opening upward when room allows (matching Windows 11 taskbar Jump List submenus)
+/// and clamped within `mon`.
+fn cursor_popup_rect(cursor: RectI, w: i32, h: i32, mon: RectI) -> RectI {
+    let left = if cursor.left + w <= mon.right {
+        cursor.left
+    } else {
+        cursor.left - w
+    }
+    .clamp(mon.left, (mon.right - w).max(mon.left));
+    let top = if cursor.top - h >= mon.top {
+        cursor.top - h
+    } else {
+        cursor.top
+    }
+    .clamp(mon.top, (mon.bottom - h).max(mon.top));
+    RectI { left, top, right: left + w, bottom: top + h }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let close = match msg {
-        WM_ACTIVATE => (wp.0 & 0xFFFF) as u32 == WA_INACTIVE,
-        WM_KEYDOWN => wp.0 as u16 == VK_ESCAPE.0,
-        _ => false,
-    };
-    if close {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    match msg {
+        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(lp.0 as usize), LPARAM(0));
+            }
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(1));
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     if let Some(r) = super::route(hwnd, msg, wp, lp) {
         return r;
@@ -272,6 +305,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub struct Flyout {
     pub hwnd: HWND,
     pub kind: FlyoutKind,
+    pub rect: RectI,
     visual: IslandVisual,
     scale: f32,
     /// Its size (DIP).
@@ -287,7 +321,9 @@ impl Flyout {
         let s = mon.scale;
         let (w, h) = ((size_dip.0 * s).round() as i32, (size_dip.1 * s).round() as i32);
         let gap = (GAP * s).round() as i32;
-        let r = if matches!(kind, FlyoutKind::Menu(MenuOf::Task(_))) {
+        let r = if matches!(kind, FlyoutKind::Menu(MenuOf::TaskApp(_))) {
+            cursor_popup_rect(anchor, w, h, mon.rect)
+        } else if matches!(kind, FlyoutKind::Menu(MenuOf::Task(_))) {
             geometry::beside(anchor, w, h, mon.rect, gap, side)
         } else {
             geometry::flyout_rect(anchor, w, h, mon.rect, gap, side)
@@ -324,7 +360,7 @@ impl Flyout {
             Ok(visual)
         })();
         match built {
-            Ok(visual) => Ok(Flyout { hwnd, kind, visual, scale: s, size: size_dip, origin: Vector2 { x: ox, y: oy } }),
+            Ok(visual) => Ok(Flyout { hwnd, kind, rect: r, visual, scale: s, size: size_dip, origin: Vector2 { x: ox, y: oy } }),
             Err(e) => {
                 unsafe {
                     let _ = DestroyWindow(hwnd);

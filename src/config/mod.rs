@@ -320,6 +320,8 @@ pub fn with_panel(list: &[String], name: &str) -> Vec<String> {
 
 /// The theme whose colours come from the desktop's picture.
 pub const WALLPAPER_THEME: &str = "wallpaper";
+/// The theme that automatically follows Windows' Light / Dark mode.
+pub const SYSTEM_THEME: &str = "system";
 
 /// Those colours, once the picture has been looked at.
 static FROM_WALLPAPER: Mutex<Option<Theme>> = Mutex::new(None);
@@ -336,28 +338,34 @@ fn wallpaper_theme() -> Theme {
     FROM_WALLPAPER.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
+fn light_theme() -> Theme {
+    Theme {
+        backdrop: Backdrop::Glass,
+        tint: Rgba(0xF2, 0xF2, 0xF7, 0xB3),
+        text: INK,
+        subtext: INK_DIM,
+        accent: ACCENT,
+        chosen: false,
+    }
+}
+
+fn system_theme() -> Theme {
+    if crate::render::system_light_mode() { light_theme() } else { Theme::default() }
+}
+
 /// In the order Settings shows them.
-fn builtin_themes() -> [(&'static str, Theme); 11] {
+fn builtin_themes() -> [(&'static str, Theme); 12] {
     let solid = |tint| Theme { backdrop: Backdrop::Solid, tint, ..Theme::default() };
     let glass = |(r, g, b), accent| Theme { tint: Rgba(r, g, b, 0xB8), accent, ..Theme::default() };
     [
+        (SYSTEM_THEME, system_theme()),
         (WALLPAPER_THEME, wallpaper_theme()),
         ("glass", Theme::default()),
         // Glass in greys only: no colour at all.
         ("mono", Theme { tint: Rgba(0x1C, 0x1C, 0x1E, 0xB8), accent: Rgba(0xE5, 0xE5, 0xEA, 0xFF), ..Theme::default() }),
         ("black", solid(Rgba(0x00, 0x00, 0x00, 0xFF))),
         ("graphite", solid(Rgba(0x2B, 0x2B, 0x2E, 0xFF))),
-        (
-            "light",
-            Theme {
-                backdrop: Backdrop::Glass,
-                tint: Rgba(0xF2, 0xF2, 0xF7, 0xB3),
-                text: INK,
-                subtext: INK_DIM,
-                accent: ACCENT,
-                chosen: false,
-            },
-        ),
+        ("light", light_theme()),
         ("ocean", glass((0x0B, 0x25, 0x3B), Rgba(0x66, 0xCC, 0xFF, 0xFF))),
         ("forest", glass((0x0F, 0x29, 0x1C), Rgba(0x83, 0xE3, 0xA2, 0xFF))),
         ("sunset", glass((0x35, 0x18, 0x14), Rgba(0xFF, 0xA5, 0x6E, 0xFF))),
@@ -370,8 +378,11 @@ fn builtin_themes() -> [(&'static str, Theme); 11] {
 #[serde(default, deny_unknown_fields)]
 pub struct PopupsCfg {
     pub volume: bool,
+    /// Sound played when adjusting volume (`"off"`, `"1"`..=`"6"`).
+    pub volume_sound: String,
     pub mic: bool,
     pub caps_lock: bool,
+    pub num_lock: bool,
     pub brightness: bool,
     pub bluetooth: bool,
     /// A Bluetooth device went away (#74). Off at first: devices leave on
@@ -386,7 +397,7 @@ pub struct PopupsCfg {
 
 impl Default for PopupsCfg {
     fn default() -> Self {
-        Self { volume: true, mic: true, caps_lock: true, brightness: true, bluetooth: true, bluetooth_gone: false, notifications: true, wifi: false, duration_ms: 1500 }
+        Self { volume: true, volume_sound: "1".into(), mic: true, caps_lock: true, num_lock: true, brightness: true, bluetooth: true, bluetooth_gone: false, notifications: true, wifi: false, duration_ms: 1500 }
     }
 }
 
@@ -725,6 +736,8 @@ pub struct TaskbarCfg {
     pub height: f32,
     /// Gap between the dock and the screen edge in DIPs (0..=24).
     pub gap: f32,
+    /// Outer corner radius of the dock in DIPs (0..=28).
+    pub radius: f32,
     /// The app icons' size in percent (100..=150).
     pub icons: f32,
     /// Pinned apps: paths or `shell:AppsFolder\<id>`. Absent until imported
@@ -774,6 +787,7 @@ impl Default for TaskbarCfg {
             wheel_volume: false,
             height: 48.0,
             gap: 8.0,
+            radius: 14.0,
             icons: 100.0,
             pinned: None,
             windows_pins: None,
@@ -809,6 +823,11 @@ impl TaskbarCfg {
             BarShape::Notch => 0.0,
             BarShape::Island => self.gap.clamp(0.0, 24.0),
         }
+    }
+
+    /// Outer corner radius of the dock in DIPs (0..=28).
+    pub fn radius_dip(&self) -> f32 {
+        self.radius.clamp(0.0, 28.0)
     }
 }
 

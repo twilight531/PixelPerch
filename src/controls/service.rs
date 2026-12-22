@@ -440,7 +440,13 @@ fn apply(d: &mut Devices, a: &ControlAction) -> Result<(), String> {
     let audio = || d.audio.as_ref().ok_or_else(|| k!("No sound device").to_string());
     let win = |r: windows::core::Result<()>| r.map_err(|e| e.message().to_string());
     match a {
-        ControlAction::Volume(v) => win(audio()?.set_volume(*v)),
+        ControlAction::Volume(v) => {
+            let r = win(audio()?.set_volume(*v));
+            if r.is_ok() && *v > 0.0 {
+                crate::controls::audio::play_volume_chime();
+            }
+            r
+        }
         ControlAction::AppVolume(key, v) => win(audio()?.set_app_volume(key, *v)),
         ControlAction::AppMute(key, on) => win(audio()?.set_app_mute(key, *on)),
         ControlAction::SpeakerMute(m) => win(audio()?.set_speaker_mute(*m)),

@@ -54,6 +54,10 @@ const GLYPH_TASKBAR: char = '\u{E75B}';
 const GLYPH_PAUSE: char = '\u{E769}';
 const GLYPH_PLAY: char = '\u{E768}';
 const GLYPH_REFRESH: char = '\u{E72C}';
+const GLYPH_ADMIN: char = '\u{E7EF}';
+const GLYPH_FOLDER: char = '\u{E838}';
+const GLYPH_PROPERTIES: char = '\u{E90F}';
+const GLYPH_NETWORK: char = '\u{E839}';
 /// The pulse the island's own Task Manager tab wears too.
 const GLYPH_TASK_MANAGER: char = '\u{E9D9}';
 const TASK_MANAGER_EXE: &str = "taskmgr.exe";
@@ -226,6 +230,39 @@ fn end_program(pid: u32) {
     }
 }
 
+/// Runs a Shell verb (`open`, `runas`, etc.) on `target`.
+fn shell_verb(target: &str, verb: &str, args: Option<&str>) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::HSTRING;
+    let v = HSTRING::from(verb);
+    let t = HSTRING::from(target);
+    let a = args.map(HSTRING::from);
+    unsafe {
+        let _ = ShellExecuteW(None, &v, &t, a.as_ref().map_or(windows::core::PCWSTR::null(), |s| windows::core::PCWSTR(s.as_ptr())), None, SW_SHOWNORMAL);
+    }
+}
+
+/// Opens Windows' native Properties dialog for a `.lnk` or `.exe`.
+fn shell_properties(path: &str) {
+    use windows::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+    use windows::core::{HSTRING, PCWSTR};
+    let verb = HSTRING::from("properties");
+    let file = HSTRING::from(path);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = ShellExecuteExW(&mut info);
+    }
+}
+
 /// Where to look for an app's icon, best first: its pin, its app id, its
 /// program. For our own windows the program comes first: its embedded icon
 /// is always current, unlike the package's logo.
@@ -275,6 +312,9 @@ pub(super) enum MenuCmd {
     CloseAll(String),
     EndTask(String),
     Launch(String),
+    LaunchAdmin(String),
+    OpenLocation(String),
+    Properties(String),
     Jump(JumpAction),
     Open(String),
     Run(TrayCommand),
@@ -661,6 +701,68 @@ impl Host {
         self.toggle_menu(i, MenuOf::Task(key), items, anchor, width);
     }
 
+    /// Secondary right-click menu on the app row inside the taskbar Jump List.
+    /// Stacks directly on top of the primary menu near the mouse cursor without
+    /// closing the primary Jump List.
+    fn task_app_submenu(&mut self, i: usize, key: &str, anchor: RectI) {
+        let Some(group) = self.bar_groups(i).into_iter().find(|g| g.key == key) else { return };
+        let zh = crate::i18n::current().locale().starts_with("zh");
+        let file_path = self.app_file_path(&group);
+        let mut items = Vec::with_capacity(5);
+        items.push(MenuItem::item(tr("Open").into(), Some(GLYPH_OPEN), None, false, MenuCmd::Launch(group.key.clone())));
+        if let Some(path) = &file_path {
+            let label = if zh { "以管理员身份运行" } else { "Run as administrator" };
+            items.push(MenuItem::item(label.into(), Some(GLYPH_ADMIN), None, false, MenuCmd::LaunchAdmin(path.clone())));
+        }
+        let pin_line = if group.pin.is_some() { TaskLine::Unpin } else { TaskLine::Pin };
+        items.push(MenuItem::item(tr(pin_line.label()).into(), Some(pin_line.glyph()), None, false, MenuCmd::TogglePin(group.key.clone())));
+        if let Some(path) = &file_path {
+            let loc_label = if zh { "打开文件所在位置" } else { "Open file location" };
+            items.push(MenuItem::item(loc_label.into(), Some(GLYPH_FOLDER), None, false, MenuCmd::OpenLocation(path.clone())));
+            let prop_label = if zh { "属性" } else { "Properties" };
+            items.push(MenuItem::item(prop_label.into(), Some(GLYPH_PROPERTIES), None, false, MenuCmd::Properties(path.clone())));
+        }
+        let kinds: Vec<MenuRowKind> = items.iter().map(|it| it.kind).collect();
+        let (_, size) = flyout::menu_layout(&kinds, flyout::MENU_W);
+        let kind = FlyoutKind::Menu(MenuOf::TaskApp(group.key));
+        match Flyout::open(&self.dev, &self.theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
+            Ok(f) => {
+                let open = OpenFlyout {
+                    flyout: f,
+                    bar: i,
+                    anchor,
+                    rows: Vec::new(),
+                    items,
+                    menu_width: flyout::MENU_W,
+                    hover: None,
+                    tracking: false,
+                    tray: Vec::new(),
+                };
+                self.draw_menu(&open);
+                self.replace_submenu(open);
+                if let Some(s) = &self.submenu {
+                    s.flyout.show();
+                }
+            }
+            Err(e) => log::debug(&format!("taskbar submenu failed: {e}")),
+        }
+    }
+
+    /// Resolves a filesystem path (`.lnk` or `.exe`) for secondary shell actions
+    /// (Run as administrator, Open file location, Properties). Returns `None` for
+    /// Store/UWP apps that only have a `shell:AppsFolder\...` identifier.
+    fn app_file_path(&self, g: &Group) -> Option<String> {
+        if let Some(pin) = self.pin_entry(g)
+            && !pin.to_ascii_lowercase().starts_with("shell:")
+            && std::path::Path::new(&pin).exists()
+        {
+            return Some(pin);
+        }
+        self.first_window(g)
+            .map(|w| w.exe.clone())
+            .filter(|e| !e.is_empty() && std::path::Path::new(e).exists())
+    }
+
     /// The apps that didn't fit, with their icons; picking one acts like a
     /// click on it.
     pub(super) fn more_menu(&mut self, i: usize) {
@@ -698,6 +800,105 @@ impl Host {
             .collect();
         let anchor = self.bars[i].part_on_screen(BarHit::Lang);
         self.toggle_menu(i, MenuOf::Lang, items, anchor, flyout::MENU_W);
+    }
+
+    /// Right click on the network button.
+    pub(super) fn net_menu(&mut self, i: usize) {
+        let zh = crate::i18n::current().locale().starts_with("zh");
+        let items = vec![
+            MenuItem::item(
+                if zh { "诊断网络问题" } else { "Diagnose network problems" }.into(),
+                Some(GLYPH_PROPERTIES),
+                None,
+                false,
+                MenuCmd::Start("ms-contact-support:///?ActivationType=NetworkDiagnostics".into()),
+            ),
+            MenuItem::item(
+                if zh { "网络适配器" } else { "Network connections" }.into(),
+                Some(GLYPH_NETWORK),
+                None,
+                false,
+                MenuCmd::Start("ncpa.cpl".into()),
+            ),
+            MenuItem::separator(),
+            MenuItem::item(
+                if zh { "网络和 Internet 设置" } else { "Network and Internet settings" }.into(),
+                Some(GLYPH_SETTINGS),
+                None,
+                false,
+                MenuCmd::Start("ms-settings:network".into()),
+            ),
+        ];
+        let anchor = self.bars[i].part_on_screen(BarHit::Net);
+        self.toggle_menu(i, MenuOf::Net, items, anchor, flyout::MENU_W);
+    }
+
+    /// Right click on the volume/speaker button.
+    pub(super) fn sound_menu(&mut self, i: usize) {
+        let zh = crate::i18n::current().locale().starts_with("zh");
+        let items = vec![
+            MenuItem::item(
+                if zh { "声音问题疑难解答" } else { "Troubleshoot sound problems" }.into(),
+                Some(GLYPH_PROPERTIES),
+                None,
+                false,
+                MenuCmd::Start("ms-contact-support:///?ActivationType=AudioTroubleshooter".into()),
+            ),
+            MenuItem::separator(),
+            MenuItem::item(
+                if zh { "打开音量合成器" } else { "Open volume mixer" }.into(),
+                Some(GLYPH_SETTINGS),
+                None,
+                false,
+                MenuCmd::Start("ms-settings:apps-volume".into()),
+            ),
+            MenuItem::item(
+                if zh { "声音设置" } else { "Sound settings" }.into(),
+                Some(GLYPH_SETTINGS),
+                None,
+                false,
+                MenuCmd::Start("ms-settings:sound".into()),
+            ),
+        ];
+        let anchor = self.bars[i].part_on_screen(BarHit::Sound);
+        self.toggle_menu(i, MenuOf::Sound, items, anchor, flyout::MENU_W);
+    }
+
+    /// Right click on the battery button.
+    pub(super) fn battery_menu(&mut self, i: usize) {
+        let zh = crate::i18n::current().locale().starts_with("zh");
+        let items = vec![MenuItem::item(
+            if zh { "电源和睡眠设置" } else { "Power and sleep settings" }.into(),
+            Some(GLYPH_SETTINGS),
+            None,
+            false,
+            MenuCmd::Start("ms-settings:powersleep".into()),
+        )];
+        let anchor = self.bars[i].part_on_screen(BarHit::Battery);
+        self.toggle_menu(i, MenuOf::Battery, items, anchor, flyout::MENU_W);
+    }
+
+    /// Right click on the clock/date button.
+    pub(super) fn clock_menu(&mut self, i: usize) {
+        let zh = crate::i18n::current().locale().starts_with("zh");
+        let items = vec![
+            MenuItem::item(
+                if zh { "调整日期和时间" } else { "Adjust date and time" }.into(),
+                Some(GLYPH_SETTINGS),
+                None,
+                false,
+                MenuCmd::Start("ms-settings:dateandtime".into()),
+            ),
+            MenuItem::item(
+                if zh { "通知设置" } else { "Notification settings" }.into(),
+                Some(GLYPH_SETTINGS),
+                None,
+                false,
+                MenuCmd::Start("ms-settings:notifications".into()),
+            ),
+        ];
+        let anchor = self.bars[i].part_on_screen(BarHit::Clock);
+        self.toggle_menu(i, MenuOf::Clock, items, anchor, flyout::MENU_W);
     }
 
     /// Right click on the dock itself, at (`x`, `y`) in bar `i` (client px).
@@ -816,6 +1017,16 @@ impl Host {
                 if let Some(g) = find(&key) {
                     self.launch_group(&groups[g]);
                 }
+            }
+            MenuCmd::LaunchAdmin(path) => {
+                shell_verb(&path, "runas", None);
+            }
+            MenuCmd::OpenLocation(path) => {
+                let arg = format!("/select,\"{path}\"");
+                shell_verb("explorer.exe", "open", Some(&arg));
+            }
+            MenuCmd::Properties(path) => {
+                shell_properties(&path);
             }
             MenuCmd::Jump(action) => {
                 jumplist::launch_item(&action);
@@ -991,15 +1202,29 @@ impl Host {
 
     /// Puts `open` up in place of any flyout showing (which fades away).
     pub(super) fn replace_flyout(&mut self, open: OpenFlyout) {
+        self.close_submenu();
         if let Some(old) = self.flyout.replace(open) {
             self.tip.hide();
             self.fade(old.flyout);
         }
     }
 
+    fn replace_submenu(&mut self, open: OpenFlyout) {
+        if let Some(old) = self.submenu.replace(open) {
+            self.fade(old.flyout);
+        }
+    }
+
+    pub(super) fn close_submenu(&mut self) {
+        if let Some(s) = self.submenu.take() {
+            self.fade(s.flyout);
+        }
+    }
+
     /// Closes the flyout, remembering it so a click on its button right
     /// after doesn't reopen it.
     pub(super) fn close_flyout(&mut self) {
+        self.close_submenu();
         if let Some(f) = self.flyout.take() {
             let was_tray = f.is_overflow();
             let bar = f.bar;
@@ -1099,6 +1324,21 @@ impl Host {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP if self.flyout.as_ref().is_some_and(OpenFlyout::is_overflow) => {
                 self.overflow_click(msg, lp);
             }
+            WM_RBUTTONUP => {
+                let f = self.flyout.as_ref()?;
+                if f.is_menu() {
+                    let (px, py) = point(lp);
+                    let (x, y) = f.flyout.to_dip(px, py);
+                    if let Some((RowHit::Open(k), _)) = f.hit(x, y)
+                        && let Some(MenuCmd::Launch(key)) = f.items.get(k).and_then(|it| it.cmd.clone())
+                    {
+                        let bar = f.bar;
+                        let r = f.flyout.rect;
+                        let anchor = RectI { left: r.left + px, top: r.top + py, right: r.left + px + 1, bottom: r.top + py + 1 };
+                        self.task_app_submenu(bar, &key, anchor);
+                    }
+                }
+            }
             WM_LBUTTONUP => {
                 let f = self.flyout.as_ref()?;
                 let (px, py) = point(lp);
@@ -1124,8 +1364,75 @@ impl Host {
                     None => {}
                 }
             }
-            WM_CLOSE => self.on_flyout_left(),
+            WM_CLOSE => self.on_flyout_close(wp.0 as isize, lp.0 != 0),
             WM_TIMER if wp.0 == TIMER_TRAY_MENU => self.on_tray_menu_timer(),
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    pub(super) fn on_flyout_close(&mut self, activated: isize, is_esc: bool) {
+        if !is_esc && self.submenu.as_ref().is_some_and(|s| s.flyout.hwnd.0 as isize == activated) {
+            return;
+        }
+        self.on_flyout_left();
+    }
+
+    pub(super) fn on_submenu_close(&mut self, activated: isize, is_esc: bool) {
+        if is_esc {
+            self.close_submenu();
+            if let Some(f) = &self.flyout {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(f.flyout.hwnd);
+                }
+            }
+            return;
+        }
+        if self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == activated) {
+            self.close_submenu();
+            return;
+        }
+        self.close_flyout();
+    }
+
+    /// Messages for the stacked secondary context menu.
+    pub(super) fn on_submenu(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_MOUSEMOVE => {
+                let s = self.submenu.as_mut()?;
+                let (px, py) = point(lp);
+                let (x, y) = s.flyout.to_dip(px, py);
+                let found = s.hit(x, y);
+                let hit = found.map(|(h, _)| h);
+                if !s.tracking {
+                    track_leave(s.flyout.hwnd, TME_LEAVE);
+                    s.tracking = true;
+                }
+                if hit != s.hover {
+                    s.hover = hit;
+                    s.flyout.show_hover(found.map(|(_, r)| r), &self.theme);
+                }
+            }
+            WM_MOUSELEAVE => {
+                let s = self.submenu.as_mut()?;
+                s.tracking = false;
+                if s.hover.take().is_some() {
+                    s.flyout.show_hover(None, &self.theme);
+                }
+            }
+            WM_LBUTTONUP => {
+                let s = self.submenu.as_ref()?;
+                let (px, py) = point(lp);
+                let (x, y) = s.flyout.to_dip(px, py);
+                if let Some((RowHit::Open(k), _)) = s.hit(x, y)
+                    && let Some(cmd) = s.items.get(k).and_then(|it| it.cmd.clone())
+                {
+                    let bar = s.bar;
+                    self.close_flyout();
+                    self.run_menu(bar, cmd);
+                }
+            }
+            WM_CLOSE => self.on_submenu_close(wp.0 as isize, lp.0 != 0),
             _ => return None,
         }
         Some(LRESULT(0))
@@ -1157,6 +1464,7 @@ impl Host {
         self.bars.iter().any(|b| b.hwnd.0 as isize == h)
             || self.peek.as_ref().is_some_and(|p| p.hwnd.0 as isize == h)
             || self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == h)
+            || self.submenu.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == h)
             || self.fading.iter().any(|f| f.hwnd.0 as isize == h)
     }
 }

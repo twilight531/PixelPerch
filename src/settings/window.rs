@@ -594,7 +594,12 @@ impl Win {
                     None => self.write(t, k, &value),
                 }
             }
-            Hit::Choice(t, k, v) => self.write(t, k, &toml_string(v)),
+            Hit::Choice(t, k, v) => {
+                self.write(t, k, &toml_string(v));
+                if t == "popups" && k == "volume_sound" {
+                    crate::controls::audio::preview_volume_sound(v);
+                }
+            }
             Hit::Panel(name, on) => {
                 let list = toggle_panel(&self.view.cfg.panels, name, on);
                 if list.is_empty() {

@@ -185,8 +185,22 @@ fn apply(audio: &Audio, key: VolumeKey) -> windows::core::Result<()> {
     match key {
         VolumeKey::Mute => audio.set_speaker_mute(!muted),
         // Like Windows, a step also unmutes (set_volume does above 0).
-        VolumeKey::Up => audio.set_volume(next_level(level, true)),
-        VolumeKey::Down => audio.set_volume(next_level(level, false)),
+        VolumeKey::Up => {
+            let next = next_level(level, true);
+            audio.set_volume(next)?;
+            if next > 0.0 {
+                crate::controls::audio::play_volume_chime();
+            }
+            Ok(())
+        }
+        VolumeKey::Down => {
+            let next = next_level(level, false);
+            audio.set_volume(next)?;
+            if next > 0.0 {
+                crate::controls::audio::play_volume_chime();
+            }
+            Ok(())
+        }
     }
 }
 

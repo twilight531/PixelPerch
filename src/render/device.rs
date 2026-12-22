@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct2D::{D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device};
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory6};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_UNSPECIFIED, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory6};
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
 use windows::Win32::System::WinRT::Composition::ICompositorInterop;
@@ -31,9 +31,9 @@ pub fn works() -> bool {
 
 fn create_d3d() -> Result<ID3D11Device> {
     unsafe {
-        // Integrated GPU first, so the NVIDIA GPU can stay asleep.
+        // Follow Windows' default GPU preference (avoids cross-adapter copies on dGPU-attached displays).
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_UNSPECIFIED)?;
 
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
         let mut d3d = None;
@@ -86,6 +86,16 @@ impl RenderDevice {
             let all = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
             if let Err(e) = HeapSetInformation(None, HeapOptimizeResources, Some((&raw const all).cast()), size_of_val(&all)) {
                 crate::log::debug(&format!("heaps keep their spare memory: {e}"));
+            }
+        }
+    }
+
+    /// Lightweight idle trim: asks DXGI to trim driver scratch buffers without
+    /// evicting Direct2D glyph/geometry caches needed for instant reopen.
+    pub fn trim_idle(&self) {
+        unsafe {
+            if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() {
+                d.Trim();
             }
         }
     }

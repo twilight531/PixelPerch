@@ -72,7 +72,7 @@ use windows::core::w;
 
 use crate::config::{BatteryOpens, Config, TaskbarCfg, Theme};
 use crate::controls::system::send_keys;
-use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_APPBAR, WM_APP_NET, WM_APP_NUMBER, WM_APP_PINS, WM_APP_TASKS};
+use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_APPBAR, WM_APP_FRAME, WM_APP_NET, WM_APP_NUMBER, WM_APP_PINS, WM_APP_TASKS};
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use crate::layout::RectI;
 use crate::log;
@@ -177,6 +177,8 @@ enum Deferred {
     Clock,
     /// A dock's resize animation ended (its raw HWND).
     AnimDone(isize),
+    /// A dock's VSync lens frame arrived while busy (its raw HWND).
+    LensFrame(isize),
     /// Windows reported a battery or power source change.
     Battery,
     /// The microphone was muted or unmuted, or is another one now.
@@ -193,8 +195,8 @@ enum Deferred {
     /// A window was cloaked or uncloaked.
     Window(isize),
     PeekClick(isize, u32, isize),
-    /// A flyout asked to close (its raw HWND).
-    Close(isize),
+    /// A flyout asked to close: `(hwnd, activated_hwnd, is_escape)`.
+    Close(isize, isize, bool),
     /// An app added, changed or removed a tray icon.
     Tray,
     /// Explorer made a taskbar (it restarted), or changed the work area.
@@ -232,6 +234,10 @@ enum RightMenu {
     WinX,
     Task(usize),
     Tray(usize),
+    Net,
+    Sound,
+    Battery,
+    Clock,
     Nothing,
     Dock,
 }
@@ -241,6 +247,10 @@ fn right_menu(hit: Option<BarHit>) -> RightMenu {
         Some(BarHit::Start) => RightMenu::WinX,
         Some(BarHit::Task(g)) => RightMenu::Task(g),
         Some(BarHit::Tray(k)) => RightMenu::Tray(k),
+        Some(BarHit::Net) => RightMenu::Net,
+        Some(BarHit::Sound) => RightMenu::Sound,
+        Some(BarHit::Battery) => RightMenu::Battery,
+        Some(BarHit::Clock) => RightMenu::Clock,
         Some(BarHit::More) => RightMenu::Nothing,
         _ => RightMenu::Dock,
     }
@@ -321,6 +331,8 @@ struct Host {
     watching: Option<isize>,
     icons: icons::IconCache,
     flyout: Option<buttons::OpenFlyout>,
+    /// Stacked secondary context menu (e.g. right-click on the app row inside a Jump List).
+    submenu: Option<buttons::OpenFlyout>,
     /// The last flyout to close, which bar it was on, and when (ms since boot).
     last_close: Option<(flyout::FlyoutKind, usize, u64)>,
     /// When a right click went to an icon in the "^" flyout (ms since boot):
@@ -380,6 +392,7 @@ fn run(job: Deferred) {
         Deferred::Shutdown => drop(slot.take()),
         Deferred::Clock => slot.iter_mut().for_each(Host::tick),
         Deferred::AnimDone(key) => slot.iter_mut().for_each(|h| h.on_anim_done(key)),
+        Deferred::LensFrame(key) => slot.iter_mut().for_each(|h| h.on_lens_frame_hwnd(key)),
         Deferred::Battery => slot.iter_mut().for_each(Host::refresh_battery),
         Deferred::Mic => slot.iter_mut().for_each(Host::refresh_mic),
         Deferred::Sound(now) => slot.iter_mut().for_each(|h| h.refresh_sound(now)),
@@ -392,7 +405,7 @@ fn run(job: Deferred) {
                 h.on_peek(msg, LPARAM(lp));
             }
         }
-        Deferred::Close(w) => slot.iter_mut().for_each(|h| h.on_close(w)),
+        Deferred::Close(w, activated, is_esc) => slot.iter_mut().for_each(|h| h.on_close(w, activated, is_esc)),
         Deferred::Tray => slot.iter_mut().for_each(Host::on_tray_changed),
         Deferred::Explorer => slot.iter_mut().for_each(Host::check_explorer),
         Deferred::Notifications(all) => slot.iter_mut().for_each(|h| h.on_notifications(&all)),
@@ -432,6 +445,7 @@ fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     for b in &mut h.bars {
         b.visual.set_pace(h.cfg.speed.pace());
         b.set_status_order(&h.cfg.status_order);
+        b.set_radius(h.cfg.radius_dip());
     }
     if pins_changed {
         h.load_pins();
@@ -510,6 +524,10 @@ pub fn route(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             QUEUE.with_borrow_mut(|q| q.push_back(Deferred::AnimDone(hwnd.0 as isize)));
             return Some(LRESULT(0));
         }
+        if msg == WM_APP_FRAME {
+            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::LensFrame(hwnd.0 as isize)));
+            return Some(LRESULT(0));
+        }
         if msg == WM_POWERBROADCAST && wp.0 as u32 == PBT_POWERSETTINGCHANGE {
             QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Battery));
             return Some(LRESULT(0));
@@ -539,7 +557,7 @@ pub fn route(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             return Some(LRESULT(0));
         }
         if msg == WM_CLOSE {
-            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Close(hwnd.0 as isize)));
+            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Close(hwnd.0 as isize, wp.0 as isize, lp.0 != 0)));
             return Some(LRESULT(0));
         }
         return None;
@@ -598,6 +616,7 @@ impl Host {
             watching: None,
             icons: icons::IconCache::default(),
             flyout: None,
+            submenu: None,
             last_close: None,
             tray_menu: None,
             fading: Vec::new(),
@@ -1163,7 +1182,7 @@ impl Host {
     }
 
     /// The pointer is at `at` (px along dock `i`), or has left it: the icons
-    /// grow or shrink.
+    /// grow or shrink on display VSync (`WM_APP_FRAME`), coalescing raw mouse moves.
     fn move_lens(&mut self, i: usize, at: Option<i32>) {
         let b = &mut self.bars[i];
         if b.hiding.place() != Place::Out {
@@ -1178,33 +1197,89 @@ impl Host {
         }
         let turned = next.on != b.lens.on;
         b.lens = next;
-        if turned {
-            unsafe {
-                SetTimer(Some(b.hwnd), TIMER_LENS, lens::FRAME_MS, None);
-            }
+        b.lens_dirty = true;
+        if turned && next.on {
             // Come in over a gap between buttons, no part armed the leave
             // message: without it the dock stayed swollen against the
             // windows above it (#37) and kept a stale highlight.
-            if next.on {
-                track_leave(b.hwnd, TME_LEAVE);
+            track_leave(b.hwnd, TME_LEAVE);
+        }
+        if b.lens_frames.is_none() {
+            b.lens_last = Some(std::time::Instant::now());
+            b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
+        }
+    }
+
+    fn on_lens_frame_hwnd(&mut self, key: isize) {
+        if let Some(i) = self.bars.iter().position(|b| b.hwnd.0 as isize == key) {
+            self.on_lens_frame(i);
+        }
+    }
+
+    fn start_press_anim(&mut self, i: usize, hit: BarHit) {
+        let launch_bounce = match hit {
+            BarHit::Task(g) => self.bar_groups(i).get(g).is_some_and(|grp| grp.windows.is_empty()),
+            _ => false,
+        };
+        let b = &mut self.bars[i];
+        if b.hiding.place() != Place::Out {
+            return;
+        }
+        let mut anim = bar::PressAnim::pressed(hit, launch_bounce);
+        // Take one immediate micro-step and repaint right on mouse-down for zero-latency feel.
+        anim.step(1.0 / 120.0);
+        b.press_anim = Some(anim);
+        b.repaint(&self.dev, &self.text, &self.theme);
+        if b.lens_frames.is_none() {
+            b.lens_last = Some(std::time::Instant::now());
+            b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
+        }
+    }
+
+    fn release_press_anim(&mut self, i: usize) {
+        let b = &mut self.bars[i];
+        if let Some(anim) = &mut b.press_anim {
+            if anim.held {
+                anim.release();
+                b.lens_dirty = true;
+                if b.lens_frames.is_none() {
+                    b.lens_last = Some(std::time::Instant::now());
+                    b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
+                }
             }
-        } else if next.step(self.cfg.speed.pace()).is_none() {
-            // Still coming in, the timer paints it.
-            self.bars[i].repaint(&self.dev, &self.text, &self.theme);
+        }
+    }
+
+    fn on_lens_frame(&mut self, i: usize) {
+        let now = std::time::Instant::now();
+        let b = &mut self.bars[i];
+        if let Some(f) = &b.lens_frames {
+            f.done();
+        }
+        if b.hiding.place() != Place::Out {
+            b.lens_frames = None;
+            b.lens_last = None;
+            b.lens_dirty = false;
+            b.press_anim = None;
+            return;
+        }
+        let dt = b.lens_last.replace(now).map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f32());
+        let pace = self.cfg.speed.pace();
+        let (press_changed, press_active) = b.step_press(dt);
+        if let Some(l) = b.lens.step_dt(dt, pace) {
+            b.lens = l;
+            b.lens_dirty = false;
+            b.draw_lens(&self.dev, &self.text, &self.theme);
+        } else if press_changed || std::mem::take(&mut b.lens_dirty) {
+            b.repaint(&self.dev, &self.text, &self.theme);
+        } else if !press_active {
+            b.lens_frames = None;
+            b.lens_last = None;
         }
     }
 
     fn on_lens_timer(&mut self, i: usize) {
-        let out = self.bars[i].hiding.place() == Place::Out;
-        match self.bars[i].lens.step(self.cfg.speed.pace()).filter(|_| out) {
-            Some(l) => {
-                self.bars[i].lens = l;
-                self.bars[i].draw_lens(&self.dev, &self.text, &self.theme);
-            }
-            None => unsafe {
-                let _ = KillTimer(Some(self.bars[i].hwnd), TIMER_LENS);
-            },
-        }
+        self.on_lens_frame(i);
     }
 
     /// Runs `f` on the task list and redraws when a button changed (a title
@@ -1324,13 +1399,18 @@ impl Host {
     }
 
     /// A flyout asked to close (while the host was busy).
-    fn on_close(&mut self, w: isize) {
-        if self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == w) {
-            self.on_flyout_left();
+    fn on_close(&mut self, w: isize, activated: isize, is_esc: bool) {
+        if self.submenu.as_ref().is_some_and(|s| s.flyout.hwnd.0 as isize == w) {
+            self.on_submenu_close(activated, is_esc);
+        } else if self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == w) {
+            self.on_flyout_close(activated, is_esc);
         }
     }
 
     fn on_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if self.submenu.as_ref().is_some_and(|f| f.flyout.hwnd == hwnd) {
+            return self.on_submenu(msg, wp, lp);
+        }
         if self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd == hwnd) {
             return self.on_flyout(msg, wp, lp);
         }
@@ -1359,6 +1439,7 @@ impl Host {
             WM_TIMER if wp.0 == peekbar::TIMER_PEEK => self.on_peek_timer(i),
             WM_TIMER if wp.0 == peekbar::TIMER_AIM => self.on_aim_timer(i),
             WM_TIMER if wp.0 == TIMER_LENS => self.on_lens_timer(i),
+            WM_APP_FRAME => self.on_lens_frame(i),
             WM_APP_NUMBER => self.on_number(wp.0, lp.0 != 0),
             WM_APP_PINS => self.on_windows_pins(),
             WM_APP_NET => self.on_net_changed(),
@@ -1409,6 +1490,9 @@ impl Host {
                 self.quick_was_open = matches!(hit, Some(BarHit::Battery | BarHit::Quick | BarHit::Sound)) && quick::is_open();
                 self.start_was_open = hit == Some(BarHit::Start) && winwatch::start_is_open();
                 self.search_was_open = hit == Some(BarHit::Search) && winwatch::search_is_open();
+                if let Some(h @ (BarHit::Start | BarHit::Search | BarHit::Task(_))) = hit {
+                    self.start_press_anim(i, h);
+                }
                 self.on_press(i, x, y);
             }
             WM_MOUSEMOVE => {
@@ -1419,12 +1503,17 @@ impl Host {
                 self.move_lens(i, Some(if self.side.is_vertical() { y } else { x }));
                 if wp.0 & MK_LBUTTON.0 as usize == 0 {
                     self.press = None;
+                    self.release_press_anim(i);
                 } else if self.on_drag(i, x, y) {
+                    self.release_press_anim(i);
                     return Some(LRESULT(0));
                 }
                 self.set_hover(i, self.bars[i].hit(x, y));
             }
-            WM_MOUSELEAVE => self.on_bar_left(i),
+            WM_MOUSELEAVE => {
+                self.release_press_anim(i);
+                self.on_bar_left(i);
+            }
             WM_MOUSEHOVER => self.on_bar_hover(i),
             WM_LBUTTONDBLCLK => {
                 let (x, y) = point(lp);
@@ -1433,6 +1522,7 @@ impl Host {
                 }
             }
             WM_LBUTTONUP => {
+                self.release_press_anim(i);
                 self.tip.hide();
                 let (x, y) = point(lp);
                 match self.bars[i].hit(x, y) {
@@ -1468,6 +1558,10 @@ impl Host {
                     RightMenu::WinX => send_keys(&WIN_X),
                     RightMenu::Task(g) => self.task_menu(i, g),
                     RightMenu::Tray(k) => self.click_tray(i, k, msg),
+                    RightMenu::Net => self.net_menu(i),
+                    RightMenu::Sound => self.sound_menu(i),
+                    RightMenu::Battery => self.battery_menu(i),
+                    RightMenu::Clock => self.clock_menu(i),
                     RightMenu::Nothing => {}
                     RightMenu::Dock => self.dock_menu(i, x, y),
                 }
@@ -1538,8 +1632,14 @@ fn volume_after_wheel(level: f32, delta: i16) -> f32 {
 fn turn_volume(delta: i16) {
     let Ok(audio) = crate::controls::audio::Audio::new() else { return };
     let Some((level, _)) = audio.volume() else { return };
-    if let Err(e) = audio.set_volume(volume_after_wheel(level, delta)) {
-        log::debug(&format!("taskbar: volume from the wheel failed: {e}"));
+    let next = volume_after_wheel(level, delta);
+    match audio.set_volume(next) {
+        Ok(()) => {
+            if next > 0.0 {
+                crate::controls::audio::play_volume_chime();
+            }
+        }
+        Err(e) => log::debug(&format!("taskbar: volume from the wheel failed: {e}")),
     }
 }
 
@@ -1691,7 +1791,10 @@ mod tests {
         assert_eq!(right_menu(Some(BarHit::Task(2))), RightMenu::Task(2));
         assert_eq!(right_menu(Some(BarHit::More)), RightMenu::Nothing);
         assert_eq!(right_menu(None), RightMenu::Dock, "an empty part keeps the dock's menu");
-        assert_eq!(right_menu(Some(BarHit::Clock)), RightMenu::Dock);
+        assert_eq!(right_menu(Some(BarHit::Net)), RightMenu::Net);
+        assert_eq!(right_menu(Some(BarHit::Sound)), RightMenu::Sound);
+        assert_eq!(right_menu(Some(BarHit::Battery)), RightMenu::Battery);
+        assert_eq!(right_menu(Some(BarHit::Clock)), RightMenu::Clock);
         assert_eq!(WIN_X, [VK_LWIN.0, b'X' as u16]);
     }
 

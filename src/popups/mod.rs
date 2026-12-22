@@ -19,6 +19,7 @@ pub enum PopupKind {
     Volume { level: f32, muted: bool },
     Mic(bool),
     Caps(bool),
+    Num(bool),
     Brightness(u8),
     Bluetooth { name: String, battery: Option<u8> },
     /// A Bluetooth device went away (#74).
@@ -56,7 +57,7 @@ impl PopupKind {
     /// The island's size for it.
     pub fn size(&self) -> SizeClass {
         match self {
-            PopupKind::Volume { .. } | PopupKind::Brightness(_) | PopupKind::Mic(_) | PopupKind::Caps(_) => SizeClass::Level,
+            PopupKind::Volume { .. } | PopupKind::Brightness(_) | PopupKind::Mic(_) | PopupKind::Caps(_) | PopupKind::Num(_) => SizeClass::Level,
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Error(_) | PopupKind::Timer { .. } | PopupKind::Reminder { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } => {
                 SizeClass::Popup
             },
@@ -175,6 +176,7 @@ pub fn popup_content(k: &PopupKind) -> PopupContent {
             (glyph, tr("Microphone").into(), if *muted { tr("Muted").into() } else { tr("On").into() }, None)
         }
         PopupKind::Caps(on) => ('\u{E765}', tr("Caps Lock").into(), on_off(*on), None),
+        PopupKind::Num(on) => ('\u{E75F}', "Num Lock".into(), on_off(*on), None),
         PopupKind::Brightness(b) => ('\u{E706}', tr("Brightness").into(), format!("{b}%"), Some(*b as f32 / 100.0)),
         PopupKind::Bluetooth { name, battery } => {
             let detail = match battery {

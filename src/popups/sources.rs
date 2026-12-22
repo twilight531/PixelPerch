@@ -28,7 +28,7 @@ use windows::Win32::System::Power::{
     HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
 };
 use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NUMLOCK};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE,
     RIM_TYPEKEYBOARD, RegisterRawInputDevices,
@@ -231,8 +231,15 @@ pub fn unregister_caps_lock() {
     }
 }
 
-/// From `WM_INPUT`: on a Caps Lock key release, the new caps lock state.
-pub fn caps_lock_from_raw_input(lparam: LPARAM) -> Option<bool> {
+/// Lock key state reported from `WM_INPUT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockKey {
+    Caps(bool),
+    Num(bool),
+}
+
+/// From `WM_INPUT`: on a Caps Lock or Num Lock key release, the new lock state.
+pub fn lock_key_from_raw_input(lparam: LPARAM) -> Option<LockKey> {
     unsafe {
         let mut raw = RAWINPUT::default();
         let mut size = size_of::<RAWINPUT>() as u32;
@@ -247,10 +254,24 @@ pub fn caps_lock_from_raw_input(lparam: LPARAM) -> Option<bool> {
             return None;
         }
         let kb = raw.data.keyboard;
-        if kb.VKey != VK_CAPITAL.0 || (kb.Flags as u32 & RI_KEY_BREAK) == 0 {
+        if (kb.Flags as u32 & RI_KEY_BREAK) == 0 {
             return None;
         }
-        Some(GetKeyState(VK_CAPITAL.0 as i32) & 1 == 1)
+        if kb.VKey == VK_CAPITAL.0 {
+            Some(LockKey::Caps(GetKeyState(VK_CAPITAL.0 as i32) & 1 == 1))
+        } else if kb.VKey == VK_NUMLOCK.0 {
+            Some(LockKey::Num(GetKeyState(VK_NUMLOCK.0 as i32) & 1 == 1))
+        } else {
+            None
+        }
+    }
+}
+
+/// From `WM_INPUT`: on a Caps Lock key release, the new caps lock state.
+pub fn caps_lock_from_raw_input(lparam: LPARAM) -> Option<bool> {
+    match lock_key_from_raw_input(lparam) {
+        Some(LockKey::Caps(on)) => Some(on),
+        _ => None,
     }
 }
 

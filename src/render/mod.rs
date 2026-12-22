@@ -1,3 +1,4 @@
+pub mod acrylic;
 pub mod device;
 pub mod image;
 pub mod island;
@@ -29,6 +30,28 @@ pub fn transparency_enabled() -> bool {
         )
     };
     r.is_err() || v != 0
+}
+
+/// Windows' system light/dark theme switch (`SystemUsesLightTheme`, falling back
+/// to `AppsUseLightTheme`). Returns `true` in Light mode, `false` in Dark mode.
+pub fn system_light_mode() -> bool {
+    let read = |name| {
+        let mut v = 0u32;
+        let mut len = size_of::<u32>() as u32;
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut v as *mut u32).cast()),
+                Some(&mut len),
+            )
+        };
+        r.is_ok().then_some(v != 0)
+    };
+    read(w!("SystemUsesLightTheme")).or_else(|| read(w!("AppsUseLightTheme"))).unwrap_or(false)
 }
 
 /// Whether Windows blurs what is behind a window of ours. It takes the

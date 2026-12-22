@@ -96,8 +96,7 @@ const CHEVRON: f32 = 12.0;
 const PILL_THICK: f32 = 3.0;
 const PILL_RUNNING: f32 = 6.0;
 const PILL_ACTIVE: f32 = 16.0;
-/// Behind the app in front, and behind one asking for attention.
-const ACTIVE_ALPHA: u8 = 0x1E;
+/// Behind an app asking for attention.
 const FLASH_ALPHA: u8 = 0x60;
 /// An unread badge (DIP): its height, its text, and how far it hangs over
 /// the icon's corner.
@@ -276,6 +275,96 @@ fn comes_forward(place: Place, moved: bool) -> bool {
     }
 }
 
+/// Subtle inward lift (DIP) of a hovered app icon away from the screen edge.
+const HOVER_LIFT: f32 = 2.5;
+/// Smooth C¹-continuous spring press-and-release feedback on a clicked dock icon,
+/// plus a 1-shot macOS-style inward hop when launching a non-running app.
+#[derive(Clone, Copy, Debug)]
+pub struct PressAnim {
+    pub hit: BarHit,
+    pub scale: f32,
+    pub vel: f32,
+    /// Inward hop offset (DIP) for launching an app.
+    pub hop: f32,
+    pub hop_vel: f32,
+    pub held: bool,
+    pub launch_bounce: bool,
+    /// Minimum dip time (seconds) so even a very fast tap smoothly dips before springing back.
+    pub dip_left: f32,
+}
+
+const PRESS_TARGET: f32 = 0.92;
+
+impl PressAnim {
+    pub fn pressed(hit: BarHit, launch_bounce: bool) -> Self {
+        Self { hit, scale: 1.0, vel: -1.4, hop: 0.0, hop_vel: 0.0, held: true, launch_bounce, dip_left: 0.04 }
+    }
+
+    pub fn release(&mut self) {
+        self.held = false;
+        if self.launch_bounce {
+            self.launch_bounce = false;
+            // macOS-style single upward/inward hop when launching an unstarted app.
+            self.hop_vel = 78.0;
+        }
+    }
+
+    /// Press dim factor (`0.0` at rest, `0.10` when fully pressed at `PRESS_TARGET`).
+    pub fn dim(&self) -> f32 {
+        ((1.0 - self.scale) / (1.0 - PRESS_TARGET)).clamp(0.0, 1.0) * 0.10
+    }
+
+    /// Advances the spring by `dt` seconds. Returns `(changed, still_active)`.
+    pub fn step(&mut self, dt: f32) -> (bool, bool) {
+        let mut rem = dt.clamp(0.0, 0.05);
+        let prev_scale = self.scale;
+        let prev_hop = self.hop;
+        while rem > 0.0 {
+            let h = rem.min(1.0 / 120.0);
+            rem -= h;
+            self.dip_left = (self.dip_left - h).max(0.0);
+            let pulling_down = self.held || (self.dip_left > 0.0 && self.scale > 0.935);
+            let (target, omega, zeta) = if pulling_down {
+                (PRESS_TARGET, 36.0_f32, 0.92_f32)
+            } else {
+                (1.0_f32, 32.0_f32, 0.65_f32)
+            };
+            let acc = omega * omega * (target - self.scale) - 2.0 * zeta * omega * self.vel;
+            self.vel += acc * h;
+            self.scale = (self.scale + self.vel * h).clamp(0.85, 1.05);
+
+            // Launch hop spring back to 0.0 (clamped >= 0 so it never sinks into the edge).
+            if self.hop > 0.0 || self.hop_vel.abs() > 0.01 {
+                let hop_acc = -24.0 * 24.0 * self.hop - 2.0 * 0.58 * 24.0 * self.hop_vel;
+                self.hop_vel += hop_acc * h;
+                self.hop += self.hop_vel * h;
+                if self.hop < 0.0 {
+                    self.hop = 0.0;
+                    self.hop_vel = 0.0;
+                }
+            }
+        }
+        let pulling_down = self.held || (self.dip_left > 0.0 && self.scale > 0.935);
+        let hop_settled = self.hop < 0.05 && self.hop_vel.abs() < 0.5;
+        if hop_settled {
+            self.hop = 0.0;
+            self.hop_vel = 0.0;
+        }
+        let changed = (self.scale - prev_scale).abs() >= 0.0005 || (self.hop - prev_hop).abs() >= 0.02;
+        if !pulling_down && hop_settled && (1.0 - self.scale).abs() < 0.0015 && self.vel.abs() < 0.02 {
+            self.scale = 1.0;
+            self.vel = 0.0;
+            return (changed, false);
+        }
+        if self.held && hop_settled && (PRESS_TARGET - self.scale).abs() < 0.0015 && self.vel.abs() < 0.02 {
+            self.scale = PRESS_TARGET;
+            self.vel = 0.0;
+            return (changed, false);
+        }
+        (changed, true)
+    }
+}
+
 pub struct Bar {
     pub hwnd: HWND,
     pub monitor: MonitorInfo,
@@ -285,6 +374,14 @@ pub struct Bar {
     pub hits: Vec<(RectF, BarHit)>,
     /// The icons' growth under the pointer.
     pub lens: Lens,
+    /// Press-and-release scale animation on the clicked icon.
+    pub press_anim: Option<PressAnim>,
+    /// Display-synced frame pacer while the lens animates or tracks pointer moves.
+    pub lens_frames: Option<crate::ui::glide::Frames>,
+    /// Timestamp of the last lens frame step.
+    pub lens_last: Option<std::time::Instant>,
+    /// Coalesced pointer move waiting for the next VSync frame.
+    pub lens_dirty: bool,
     /// What was last drawn, to draw again as the icons grow.
     scene: Option<BarScene>,
     /// The part the highlight is on, to keep it there as the parts move.
@@ -320,6 +417,7 @@ pub struct Bar {
     /// How large the app icons are, as far as the thickness allows.
     icons: f32,
     gap: f32,
+    radius: f32,
     /// The edge a notch dock hangs from; `None` for an island.
     hang: Option<Edge>,
     /// Along the screen's whole edge rather than fitted to its contents.
@@ -426,8 +524,8 @@ fn settles_in(window: RectI, dock: RectI, place: Place) -> bool {
 /// The gap to the screen's edge and the corners' radius (DIP). Full width,
 /// the dock lies flat on the edge with square corners, like Windows' own
 /// taskbar (#37).
-fn flat(full: bool, gap: f32) -> (f32, f32) {
-    if full { (0.0, 0.0) } else { (gap, DOCK_RADIUS) }
+fn flat(full: bool, gap: f32, radius: f32) -> (f32, f32) {
+    if full { (0.0, 0.0) } else { (gap, radius) }
 }
 
 /// `dock` in the window's own coordinates, for the window's region: the
@@ -444,7 +542,7 @@ impl Bar {
         let hang = notch.then(|| edge_of(side));
         let full = cfg.width == crate::config::BarWidth::Full;
         let top = cfg.vertical_align == VerticalAlign::Top;
-        let (edge, _) = flat(full, gap);
+        let (edge, _) = flat(full, gap, cfg.radius_dip());
         let area = geometry::reserve_rect(mon.rect, mon.scale, thick + rest_swell(), edge, side);
         let first = geometry::dock_rect(area, mon.scale, thick, edge, thick, side, top);
         let hwnd = create_window(first)?;
@@ -468,6 +566,10 @@ impl Bar {
             hits: Vec::new(),
             hovered: None, moved: false,
             lens: Lens::default(),
+            press_anim: None,
+            lens_frames: None,
+            lens_last: None,
+            lens_dirty: false,
             scene: None,
             area,
             appbar: None,
@@ -484,6 +586,7 @@ impl Bar {
             thick,
             icons: icon_scale(cfg.icon_scale(), thick),
             gap,
+            radius: cfg.radius_dip(),
             hang,
             full,
             top,
@@ -519,15 +622,27 @@ impl Bar {
 
     /// Between the dock and the screen's edge (DIP): none while full width.
     fn edge_gap(&self) -> f32 {
-        flat(self.full, self.gap).0
+        flat(self.full, self.gap, self.radius).0
     }
 
     fn radius_dip(&self) -> f32 {
-        flat(self.full, self.gap).1
+        let max_r = (self.thick + rest_swell()) / 2.0;
+        flat(self.full, self.gap, self.radius).1.min(max_r)
     }
 
     fn radius_px(&self) -> f32 {
-        self.radius_dip() * self.monitor.scale
+        (self.radius_dip() * self.monitor.scale).round()
+    }
+
+    /// Updates the dock's corner radius live in place.
+    pub fn set_radius(&mut self, radius: f32) {
+        if (self.radius - radius).abs() < 0.01 {
+            return;
+        }
+        self.radius = radius;
+        if let Some(dock) = self.dock {
+            let _ = self.jump_to(dock);
+        }
     }
 
     /// The notch's shoulder width at each end (DIP); 0 for an island, and
@@ -809,6 +924,17 @@ impl Bar {
         self.visual.set_shape(size_of_rect(dock), offset_in(dock, window), r, self.hang, sh, false)
     }
 
+    /// Advances any active press/release icon scale animation.
+    /// Returns `(needs_repaint, keep_running)`.
+    pub fn step_press(&mut self, dt: f32) -> (bool, bool) {
+        let Some(anim) = &mut self.press_anim else { return (false, false) };
+        let (changed, active) = anim.step(dt);
+        if !active && !anim.held {
+            self.press_anim = None;
+        }
+        (changed, active)
+    }
+
     /// Paints the last scene again, where everything already is.
     pub fn repaint(&self, dev: &RenderDevice, text: &TextCache, theme: &Theme) {
         let (Some(scene), Some(dock)) = (&self.scene, self.dock) else { return };
@@ -821,7 +947,15 @@ impl Bar {
             w: dock.width() as f32 / s - 2.0 * dx,
             h: dock.height() as f32 / s - 2.0 * dy,
         };
-        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons, radius: self.radius_dip() };
+        let look = Look {
+            theme,
+            side: self.side,
+            lens: self.lens,
+            hair: 1.0 / s,
+            icons: self.icons,
+            radius: self.radius_dip(),
+            press: self.press_anim.map(|p| (p.hit, p.scale, p.dim(), p.hop)),
+        };
         let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| paint(p, &self.parts, body, scene, &look));
         if let Err(e) = res {
             log::debug(&format!("taskbar draw failed: {e}"));
@@ -829,11 +963,12 @@ impl Bar {
     }
 
     /// Glides the glass highlight to the part under the pointer (or fades it).
+    /// App icons (Start, Search, Task) use macOS-style clean lift/scale without a gray backdrop mask.
     pub fn show_hover(&mut self, part: Option<BarHit>, theme: &Theme) {
         self.hovered = part;
         let s = self.monitor.scale;
         let vertical = self.side.is_vertical();
-        // It glides straight to the size its icon is growing to.
+        let part = part.filter(|h| !matches!(h, BarHit::Start | BarHit::Search | BarHit::Task(_)));
         let full = self.lens.on.then(|| self.thick + rest_swell() + BUMP);
         let cell = part.and_then(|hv| self.hits.iter().find(|(_, h)| *h == hv)).map(|(r, hit)| {
             let cell = match full {
@@ -841,15 +976,11 @@ impl Bar {
                 Some(t) => RectF { y: 0.0, h: t, ..*r },
                 None => *r,
             };
-            let app = matches!(hit, BarHit::Start | BarHit::Search | BarHit::Task(_));
-            let grows = app && full.is_some();
             let r = match hit {
                 BarHit::Tray(_) | BarHit::Chevron | BarHit::Mic | BarHit::Sound | BarHit::Quick
                 | BarHit::Battery | BarHit::Clock | BarHit::Lang | BarHit::Net => tray_highlight(cell, self.side),
                 BarHit::Desktop => wide_highlight(without_the_end(cell, self.side), self.side, self.thick - 2.0 * WIDE_INSET),
-                _ => {
-                    highlight_rect(cell, self.side, if grows { 1.0 + GROWTH } else { 1.0 } * if app { self.icons } else { 1.0 })
-                }
+                _ => highlight_rect(cell, self.side, 1.0),
             };
             RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }
         });
@@ -978,7 +1109,7 @@ pub(super) fn hit_at(hits: &[(RectF, BarHit)], x: f32, y: f32) -> Option<BarHit>
 /// The lit rim's line, `inset` inside the glass: round one corner, along the
 /// side facing the middle of the screen, and round the other.
 fn rim_path(body: RectF, radius: f32, inset: f32, side: Side) -> Vec<Vector2> {
-    const ARC_STEPS: usize = 16;
+    const ARC_STEPS: usize = 32;
     let len = if side.is_vertical() { body.h } else { body.w };
     let r = radius - inset;
     // One corner: from deep inside up to the lit side.
@@ -1011,6 +1142,8 @@ struct Look<'a> {
     icons: f32,
     /// Its corners (DIP): square while it lies flat.
     radius: f32,
+    /// Optional press state: `(hit, scale, dim_0_to_0_1, hop_dip)`.
+    press: Option<(BarHit, f32, f32, f32)>,
 }
 
 impl Look<'_> {
@@ -1018,6 +1151,33 @@ impl Look<'_> {
     fn zoom(&self, cell: RectF) -> f32 {
         let (centre, len) = if self.side.is_vertical() { (cell.y + cell.h / 2.0, cell.h) } else { (cell.x + cell.w / 2.0, cell.w) };
         self.icons * self.lens.scale(centre, len)
+    }
+
+    /// Subtle inward shift (DIP) away from the screen edge when hovering.
+    fn hover_lift(&self, cell: RectF) -> f32 {
+        let (centre, len) = if self.side.is_vertical() { (cell.y + cell.h / 2.0, cell.h) } else { (cell.x + cell.w / 2.0, cell.w) };
+        let g = ((self.lens.scale(centre, len) - 1.0) / GROWTH).clamp(0.0, 1.0);
+        g * HOVER_LIFT
+    }
+
+    fn press_state(&self, hit: BarHit) -> (f32, f32, f32) {
+        match self.press {
+            Some((h, s, d, hop)) if h == hit => (s, d, hop),
+            _ => (1.0, 0.0, 0.0),
+        }
+    }
+
+    /// Shifts `r` inward away from the screen edge by `dip`.
+    fn shifted_inward(&self, r: RectF, dip: f32) -> RectF {
+        if dip == 0.0 {
+            return r;
+        }
+        match self.side {
+            Side::Right => RectF { x: r.x - dip, ..r },
+            Side::Left => RectF { x: r.x + dip, ..r },
+            Side::Bottom => RectF { y: r.y - dip, ..r },
+            Side::Top => RectF { y: r.y + dip, ..r },
+        }
     }
 }
 
@@ -1028,13 +1188,25 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
     let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, look.radius, 0.0, side));
     p.fading_stroke(&rim_path(body, look.radius, hair / 2.0, side), hair, RIM, lit, dark);
     if has_room(parts.start) {
-        windows_logo(p, parts.start, logo_colours(scene.start_logo, scene.accent), look.zoom(parts.start));
+        let (ps, dim, hop) = look.press_state(BarHit::Start);
+        let cell = look.shifted_inward(parts.start, look.hover_lift(parts.start) + hop);
+        let mut colours = logo_colours(scene.start_logo, scene.accent);
+        if dim > 0.0 {
+            for c in &mut colours {
+                c.3 = ((f32::from(c.3)) * (1.0 - dim)).round() as u8;
+            }
+        }
+        windows_logo(p, cell, colours, look.zoom(parts.start) * ps);
     }
     if let Some(cell) = parts.search {
-        p.icon(GLYPH_SEARCH, cell, SEARCH_ICON * look.zoom(cell), theme.text);
+        let (ps, dim, hop) = look.press_state(BarHit::Search);
+        let shifted = look.shifted_inward(cell, look.hover_lift(cell) + hop);
+        let mut color = theme.text;
+        color.3 = ((f32::from(color.3)) * (1.0 - dim)).round() as u8;
+        p.icon(GLYPH_SEARCH, shifted, SEARCH_ICON * look.zoom(cell) * ps, color);
     }
-    for (cell, t) in parts.tasks.iter().zip(&scene.tasks) {
-        task(p, *cell, t, scene.accent, look);
+    for (idx, (cell, t)) in parts.tasks.iter().zip(&scene.tasks).enumerate() {
+        task(p, *cell, t, scene.accent, look, look.press_state(BarHit::Task(idx)));
     }
     if let Some(more) = parts.more {
         p.icon(GLYPH_MORE, more, ICON * 0.75 * look.icons, theme.text);
@@ -1099,26 +1271,30 @@ fn desktop_mark(cell: RectF, side: Side) -> RectF {
     }
 }
 
-/// One app's button: its background when in front or flashing, its icon
-/// (or a plain app glyph), and the running pill.
-fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
+/// One app's button (macOS Dock style): floating clean icon with no gray
+/// backdrop box, subtle inward lift on hover, press shrink+dim, and the
+/// edge running dot / active pill indicator.
+fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look, (press_scale, dim, hop): (f32, f32, f32)) {
     let (theme, side) = (look.theme, look.side);
-    let back = if t.flashing {
-        Some(Rgba(accent.0, accent.1, accent.2, FLASH_ALPHA))
-    } else if t.active {
-        Some(Rgba(theme.text.0, theme.text.1, theme.text.2, ACTIVE_ALPHA))
-    } else {
-        None
-    };
     let zoom = look.zoom(cell);
-    if let Some(c) = back {
-        p.round_rect(highlight_rect(cell, side, zoom), HIGHLIGHT_RADIUS * zoom, c);
+    // Only urgent attention flash gets an accent highlight; active/running stay clean without a gray box.
+    if t.flashing {
+        let c = Rgba(accent.0, accent.1, accent.2, FLASH_ALPHA);
+        p.round_rect(highlight_rect(cell, side, look.icons), HIGHLIGHT_RADIUS * look.icons, c);
     }
-    let icon = centred(cell, ICON * zoom);
+    let icon_zoom = zoom * press_scale;
+    let shifted = look.shifted_inward(cell, look.hover_lift(cell) + hop);
+    let icon = centred(shifted, ICON * icon_zoom);
+    let alpha = (1.0 - dim).clamp(0.0, 1.0);
     match (&t.icon, &t.large) {
-        (_, Some(large)) if zoom >= ZOOM_MIN => p.scaled_image(large, icon),
+        (_, Some(large)) if zoom >= ZOOM_MIN => p.scaled_image_alpha(large, icon, alpha),
+        (Some(bmp), _) if (press_scale - 1.0).abs() > 0.002 || dim > 0.002 || hop > 0.02 => p.scaled_image_alpha(bmp, icon, alpha),
         (Some(bmp), _) => p.crisp_image(bmp, icon),
-        (None, _) => p.icon(GLYPH_APP, icon, ICON * 0.8 * zoom, theme.subtext),
+        (None, _) => {
+            let mut c = theme.subtext;
+            c.3 = ((f32::from(c.3)) * alpha).round() as u8;
+            p.icon(GLYPH_APP, icon, ICON * 0.8 * icon_zoom, c);
+        }
     }
     if let Some(n) = &t.badge {
         let st = TextStyle { size: BADGE_TEXT, weight: 700, color: Rgba(0xFF, 0xFF, 0xFF, 0xFF), align: Align::Center, ..TextStyle::default() };
@@ -1128,7 +1304,7 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
     }
     if t.running {
         let c = if t.active { accent } else { theme.subtext };
-        let pill = pill_rect(cell, side, t.active, zoom);
+        let pill = pill_rect(cell, side, t.active, look.icons);
         p.round_rect(pill, PILL_THICK / 2.0, c);
     }
 }
@@ -1364,8 +1540,8 @@ mod tests {
 
     #[test]
     fn a_full_width_dock_lies_flat_on_the_edge_with_square_corners() {
-        assert_eq!(flat(true, 8.0), (0.0, 0.0), "like Windows' own taskbar (#37)");
-        assert_eq!(flat(false, 8.0), (8.0, DOCK_RADIUS));
+        assert_eq!(flat(true, 8.0, DOCK_RADIUS), (0.0, 0.0), "like Windows' own taskbar (#37)");
+        assert_eq!(flat(false, 8.0, DOCK_RADIUS), (8.0, DOCK_RADIUS));
     }
 
     #[test]
@@ -1689,7 +1865,7 @@ mod tests {
                 desktop: true,
                 desktop_line: true,
             };
-            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS };
+            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS, press: None };
             paint(p, &parts, RectF { x: 0.0, y: h - thick, w, h: thick }, &scene, &look);
         });
     }
