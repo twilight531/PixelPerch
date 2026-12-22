@@ -75,6 +75,19 @@ impl Host {
         self.refresh_overflow();
     }
 
+    /// Promotes (`true`) a tray icon from `^` onto the dock, or demotes (`false`)
+    /// a dock tray icon back into `^`, syncing Windows' `NotifyIconSettings`.
+    pub(super) fn set_tray_promoted(&mut self, icon: &Icon, promoted: bool) -> bool {
+        if !settings::set_promoted(&self.tray_view.settings, guid_of(icon.id), icon.uid, &icon.exe, promoted) {
+            return false;
+        }
+        self.tray_view.ids.clear();
+        self.refresh_tray();
+        self.refresh_overflow();
+        self.redraw_tray_bars();
+        true
+    }
+
     /// Windows' choice of icons may have changed (the person was just in
     /// Settings): read it again, and redraw if the dock's icons change.
     pub(super) fn recheck_tray_settings(&mut self) {

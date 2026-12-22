@@ -3,13 +3,26 @@
 //! apps and tray icons keep their new order for good; the rest, until they
 //! close.
 
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXDRAG};
 
 use super::Host;
 use super::bar::BarHit;
 use super::tray::order_key;
-use crate::layout::RectF;
+use crate::layout::{RectF, RectI};
+
+fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    (p.x, p.y)
+}
+
+fn rect_contains_pad(r: RectI, x: i32, y: i32, pad: i32) -> bool {
+    x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+}
 
 /// A button held down, and dragged once the pointer has moved enough.
 pub(super) struct Press {
@@ -90,11 +103,22 @@ impl Host {
     }
 
     /// The button came up in the "^" flyout; whether it ends a drag (and so
-    /// isn't a click).
-    pub(super) fn flyout_release(&mut self) -> bool {
-        let Some(_) = self.flyout_press.take().filter(|p| p.dragging) else { return false };
+    /// isn't a click). When `commit` is true and the pointer was dropped onto
+    /// the dock, promotes the icon from `^` onto the dock.
+    pub(super) fn flyout_release(&mut self, commit: bool) -> bool {
+        let Some(p) = self.flyout_press.take().filter(|p| p.dragging) else { return false };
         unsafe {
             let _ = ReleaseCapture();
+        }
+        if commit {
+            let (cx, cy) = cursor_pos();
+            let in_flyout = self.flyout.as_ref().is_some_and(|f| rect_contains_pad(f.flyout.rect, cx, cy, 0));
+            let over_bar = self.bars.iter().any(|b| rect_contains_pad(b.rect, cx, cy, 20));
+            if !in_flyout && over_bar
+                && let Some(icon) = self.tray_view.more.get(p.icon).cloned()
+            {
+                self.set_tray_promoted(&icon, true);
+            }
         }
         self.save_tray_order();
         true
@@ -175,13 +199,26 @@ impl Host {
     }
 
     /// The button came up, or the drag was broken off. Whether it ends a
-    /// drag (and so isn't a click).
-    pub(super) fn end_press(&mut self) -> bool {
+    /// drag (and so isn't a click). When `commit` is true and a tray icon is
+    /// dropped onto `^`, the overflow flyout, or away from the dock, demotes it
+    /// back into `^`.
+    pub(super) fn end_press(&mut self, commit: bool) -> bool {
         let Some(p) = self.press.take().filter(|p| p.dragging) else { return false };
         unsafe {
             let _ = ReleaseCapture();
         }
         if p.tray {
+            if commit {
+                let (cx, cy) = cursor_pos();
+                let over_chevron = self.bars.get(p.bar).and_then(|b| b.part_on_screen(BarHit::Chevron)).is_some_and(|r| rect_contains_pad(r, cx, cy, 8));
+                let over_overflow = self.flyout.as_ref().filter(|f| f.is_overflow()).is_some_and(|f| rect_contains_pad(f.flyout.rect, cx, cy, 8));
+                let off_bar = self.bars.get(p.bar).is_some_and(|b| !rect_contains_pad(b.rect, cx, cy, 24));
+                if (over_chevron || over_overflow || off_bar)
+                    && let Some(icon) = self.tray_view.shown.iter().find(|ic| order_key(ic) == p.key).cloned()
+                {
+                    self.set_tray_promoted(&icon, false);
+                }
+            }
             self.save_tray_order();
             return true;
         }

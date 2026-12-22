@@ -3,8 +3,8 @@
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
-    RegOpenKeyExW, RegQueryInfoKeyW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+    RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -76,12 +76,34 @@ pub fn read_look(key: &str) -> (String, Option<Vec<u8>>) {
     (tip, reg_bytes(HKEY_CURRENT_USER, sub, w!("IconSnapshot")))
 }
 
+fn find_setting<'a>(s: &'a [IconSetting], guid: Option<u128>, uid: u32, exe: &str) -> Option<&'a IconSetting> {
+    let by_guid = guid.and_then(|g| s.iter().find(|x| x.guid == Some(g)));
+    let by_exe = || s.iter().find(|x| x.exe.eq_ignore_ascii_case(exe) && x.uid.is_none_or(|u| u == uid));
+    by_guid.or_else(by_exe)
+}
+
 /// Whether an icon is kept on the taskbar: the setting with its GUID, else
 /// the one for its program with its id (or no id).
 pub fn is_promoted(s: &[IconSetting], guid: Option<u128>, uid: u32, exe: &str) -> bool {
-    let by_guid = guid.and_then(|g| s.iter().find(|x| x.guid == Some(g)));
-    let by_exe = || s.iter().find(|x| x.exe.eq_ignore_ascii_case(exe) && x.uid.is_none_or(|u| u == uid));
-    by_guid.or_else(by_exe).is_some_and(|x| x.promoted)
+    find_setting(s, guid, uid, exe).is_some_and(|x| x.promoted)
+}
+
+/// Updates Windows' own `IsPromoted` registry value for this tray icon so
+/// dragging between the `^` overflow flyout and the dock persists and stays
+/// in sync with Windows Settings.
+pub fn set_promoted(s: &[IconSetting], guid: Option<u128>, uid: u32, exe: &str, promoted: bool) -> bool {
+    let Some(setting) = find_setting(s, guid, uid, exe) else { return false };
+    let path = HSTRING::from(format!(r"Control Panel\NotifyIconSettings\{}", setting.key));
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, KEY_SET_VALUE, &mut hkey) } != ERROR_SUCCESS {
+        return false;
+    }
+    let val: u32 = u32::from(promoted);
+    let r = unsafe { RegSetValueExW(hkey, w!("IsPromoted"), None, REG_DWORD, Some(&val.to_le_bytes())) };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    r == ERROR_SUCCESS
 }
 
 /// A GUID as `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`, in the same form the

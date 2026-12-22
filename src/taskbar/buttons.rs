@@ -1283,9 +1283,9 @@ impl Host {
                 self.flyout_drag(hwnd, point(lp), over);
             }
             // The end of a drag isn't a click.
-            WM_LBUTTONUP if overflow && self.flyout_release() => {}
+            WM_LBUTTONUP if overflow && self.flyout_release(true) => {}
             WM_CAPTURECHANGED if overflow => {
-                self.flyout_release();
+                self.flyout_release(false);
             }
             WM_MOUSEMOVE => {
                 self.flyout_press = None;
