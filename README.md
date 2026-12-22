@@ -1,3 +1,13 @@
+> [!NOTE]
+> **Personal Fork of [Rover1218/PixelPerch](https://github.com/Rover1218/PixelPerch) (v1.4.0, MIT License)**
+>
+> 本分支（`custom-daily`）基于上游 `PixelPerch 1.4.0` 进行了个人向性能优化与交互增强（`main` 分支保持与上游同步）：
+>
+> - **性能与高刷优化**：修复双显卡笔记本强制集显导致的跨 GPU 拷贝卡顿（`DXGI_GPU_PREFERENCE_UNSPECIFIED`）；任务栏缩放与指针跟踪升级为 `DwmFlush` VSync 帧同步；灵动岛 Tab 指示点迁移至 Compositor Spring 动画；面板磁盘读取异步化、壁纸缩略图缓存及轻量 `IDXGIDevice3::Trim()` 空闲回收。
+> - **视觉与渲染修复**：修复悬挂式灵动岛缩回/展开时的 1px 竖向白线缝隙；开启 `CompositionBorderMode::Soft` 与整像素圆角对齐修复毛刺；升级为原生 Acrylic 饱和度 + 高斯模糊毛玻璃管线；新增 `theme = "system"` 随 Windows 亮/暗色实时切换。
+> - **macOS 风格 Dock 与动效**：移除运行中/悬停图标的圆角灰底遮罩，保留右侧运行点与聚焦长条；克制的 `1.18x` 悬停放大与轻柔内浮；新增 $C^1$ 连续弹簧按压缩放（`0.92x` + 变暗 10%）与未运行应用启动弹跳；新增 `[taskbar].radius` Dock 圆角实时调节滑块。
+> - **原生任务栏交互补全**：网络 / 音量 / 电池 / 时间日期状态按钮独立原生右键菜单；Jump List 应用行支持叠层二级右键菜单（打开 / 管理员运行 / 固定 / 文件位置 / 属性）；新增 `Num Lock` 灵动岛弹窗提示；新增键盘音量键 / 任务栏滚轮 / 灵动岛音量滑条的多音色提示音反馈与即时试听。
+
 <div align="center">
 
 <img src="package/content/Assets/logo.png" width="88" alt="PixelPerch's logo">
