@@ -140,7 +140,7 @@ impl Host {
         view.bitmaps.retain(|(id, h, _), _| live.contains(&(*id, *h)));
     }
 
-    fn tray_bitmap(&mut self, icon: &Icon, scale: f32) -> Option<ID2D1Bitmap1> {
+    pub(super) fn tray_bitmap(&mut self, icon: &Icon, scale: f32) -> Option<ID2D1Bitmap1> {
         let h = icon.icon.as_ref()?.handle();
         let px = icons::native_icon_px(TRAY_ICON, scale);
         let key = (icon.id, h.0 as isize, px);

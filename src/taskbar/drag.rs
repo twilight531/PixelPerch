@@ -3,14 +3,132 @@
 //! apps and tray icons keep their new order for good; the rest, until they
 //! close.
 
-use windows::Win32::Foundation::POINT;
+use std::sync::Once;
+
+use windows::Foundation::Numerics::Vector2;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXDRAG};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, HTTRANSPARENT, HWND_TOPMOST, RegisterClassExW, SM_CXDRAG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{BOOL, PCWSTR, Result, w};
 
 use super::Host;
-use super::bar::BarHit;
+use super::bar::{BarHit, centred};
 use super::tray::order_key;
+use crate::config::Theme;
 use crate::layout::{RectF, RectI};
+use crate::render::device::RenderDevice;
+use crate::render::island::IslandVisual;
+use crate::ui::painter::{TextCache, draw_on};
+
+const GHOST_CLASS: PCWSTR = w!("PixelPerchDragGhost");
+const GHOST_SIZE_DIP: f32 = 34.0;
+const GHOST_ICON_DIP: f32 = 20.0;
+const GHOST_RADIUS_DIP: f32 = 10.0;
+
+fn register_ghost_class() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else { return };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(ghost_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: GHOST_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    });
+}
+
+unsafe extern "system" fn ghost_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Click-through floating glass pill showing the dragged tray icon under the cursor.
+pub(super) struct DragGhost {
+    hwnd: HWND,
+    _visual: IslandVisual,
+    w: i32,
+    h: i32,
+}
+
+impl DragGhost {
+    fn open(dev: &RenderDevice, cache: &TextCache, theme: &Theme, bmp: &ID2D1Bitmap1, scale: f32, cx: i32, cy: i32) -> Result<Self> {
+        register_ghost_class();
+        let side = (GHOST_SIZE_DIP * scale).round().max(16.0) as i32;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+                GHOST_CLASS,
+                w!("PixelPerch drag ghost"),
+                WS_POPUP,
+                cx - side / 2,
+                cy - side / 2,
+                side,
+                side,
+                None,
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?
+        };
+        let built = (|| {
+            let on = BOOL(1);
+            unsafe {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&on as *const BOOL).cast(), size_of::<BOOL>() as u32);
+            }
+            let mut visual = IslandVisual::new(dev, hwnd)?;
+            visual.set_theme(theme)?;
+            visual.resize_content(dev, side as f32, side as f32)?;
+            let sz = Vector2 { x: side as f32, y: side as f32 };
+            visual.set_shape(sz, Vector2 { x: 0.0, y: 0.0 }, (GHOST_RADIUS_DIP * scale).round(), None, 0.0, false)?;
+            let cell = RectF { x: 0.0, y: 0.0, w: GHOST_SIZE_DIP, h: GHOST_SIZE_DIP };
+            let icon_rect = centred(cell, GHOST_ICON_DIP);
+            draw_on(visual.content_surface(), &dev.dwrite, cache, theme, scale, |p| {
+                p.scaled_image_alpha(bmp, icon_rect, 0.92);
+            })?;
+            Ok(visual)
+        })();
+        match built {
+            Ok(visual) => {
+                unsafe {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), cx - side / 2, cy - side / 2, side, side, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                Ok(Self { hwnd, _visual: visual, w: side, h: side })
+            }
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn move_to(&self, cx: i32, cy: i32) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), cx - self.w / 2, cy - self.h / 2, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+impl Drop for DragGhost {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
 
 fn cursor_pos() -> (i32, i32) {
     let mut p = POINT::default();
@@ -93,6 +211,17 @@ impl Host {
                 SetCapture(hwnd);
             }
             self.tip.hide();
+            let scale = self.flyout.as_ref().and_then(|f| self.bars.get(f.bar)).map_or(1.0, |b| b.monitor.scale);
+            if let Some(icon) = self.tray_view.more.get(p.icon).cloned()
+                && let Some(bmp) = self.tray_bitmap(&icon, scale)
+            {
+                let (cx, cy) = cursor_pos();
+                self.drag_ghost = DragGhost::open(&self.dev, &self.text, &self.theme, &bmp, scale, cx, cy).ok();
+            }
+        }
+        if let Some(g) = &self.drag_ghost {
+            let (cx, cy) = cursor_pos();
+            g.move_to(cx, cy);
         }
         if let Some(to) = over.filter(|to| *to != p.icon) {
             self.move_tray_icon(true, p.icon, to);
@@ -106,6 +235,7 @@ impl Host {
     /// isn't a click). When `commit` is true and the pointer was dropped onto
     /// the dock, promotes the icon from `^` onto the dock.
     pub(super) fn flyout_release(&mut self, commit: bool) -> bool {
+        self.drag_ghost = None;
         let Some(p) = self.flyout_press.take().filter(|p| p.dragging) else { return false };
         unsafe {
             let _ = ReleaseCapture();
@@ -145,12 +275,27 @@ impl Host {
                 return false;
             }
             p.dragging = true;
+            let is_tray = p.tray;
+            let key = p.key.clone();
             let hwnd = self.bars[i].hwnd;
             unsafe {
                 SetCapture(hwnd);
             }
             self.tip.hide();
             self.close_peek();
+            if is_tray {
+                let scale = self.bars[i].monitor.scale;
+                if let Some(icon) = self.tray_view.shown.iter().find(|ic| order_key(ic) == key).cloned()
+                    && let Some(bmp) = self.tray_bitmap(&icon, scale)
+                {
+                    let (cx, cy) = cursor_pos();
+                    self.drag_ghost = DragGhost::open(&self.dev, &self.text, &self.theme, &bmp, scale, cx, cy).ok();
+                }
+            }
+        }
+        if let Some(g) = &self.drag_ghost {
+            let (cx, cy) = cursor_pos();
+            g.move_to(cx, cy);
         }
         self.drag_to(i, x, y);
         true
@@ -203,6 +348,7 @@ impl Host {
     /// dropped onto `^`, the overflow flyout, or away from the dock, demotes it
     /// back into `^`.
     pub(super) fn end_press(&mut self, commit: bool) -> bool {
+        self.drag_ghost = None;
         let Some(p) = self.press.take().filter(|p| p.dragging) else { return false };
         unsafe {
             let _ = ReleaseCapture();

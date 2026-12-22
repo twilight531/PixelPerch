@@ -359,6 +359,8 @@ struct Host {
     press: Option<drag::Press>,
     /// A press on an icon in the "^" flyout.
     flyout_press: Option<drag::FlyoutPress>,
+    /// Floating icon preview following the cursor while dragging a tray icon.
+    drag_ghost: Option<drag::DragGhost>,
     /// Something dragged over the dock from elsewhere.
     over: drop::DragOver,
     /// Win+1 to 9, while ours replaces Windows' taskbar.
@@ -630,6 +632,7 @@ impl Host {
             screens: HashMap::new(),
             press: None,
             flyout_press: None,
+            drag_ghost: None,
             over: drop::DragOver::default(),
             number_keys: None,
         };
@@ -717,6 +720,7 @@ impl Host {
         self.hover = None;
         self.press = None;
         self.flyout_press = None;
+        self.drag_ghost = None;
         self.stop_speed();
         self.fading.clear();
         // Another size needs other icons.
