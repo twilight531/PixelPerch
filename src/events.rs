@@ -119,6 +119,8 @@ pub enum AppEvent {
     Identity(crate::setup::identity::Outcome),
     /// An app added, changed or removed a tray icon.
     TrayChanged,
+    /// Disk usage read asynchronously for the Widgets panel.
+    Drives(Vec<crate::widgets::drives::Drive>),
 }
 
 /// Cloneable, thread-safe handle for sending events to the UI thread.

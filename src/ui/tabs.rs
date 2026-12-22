@@ -102,7 +102,15 @@ impl TabSlide {
 
 /// Draws tab icons centred in the top row (the active one bright with a dot
 /// under it) and returns the remaining area.
-pub fn draw_tabs(p: &mut Painter, full: RectF, order: &[PanelId], active: PanelId, marker: Option<Marker>, hits: &mut Vec<HitRegion>) -> RectF {
+/// Where the active tab's resting indicator dot sits (DIPs, relative to content).
+pub fn dot_rect(full: RectF, tabs: usize, index: usize) -> RectF {
+    let (left, step) = row(full, tabs);
+    let y = full.y + (TAB_ROW_HEIGHT - TAB_SIZE) / 2.0 + 4.0;
+    let center = left + (index as f32 + 0.5) * step;
+    RectF { x: center - 2.0, y: y + TAB_SIZE - 6.0, w: 4.0, h: 4.0 }
+}
+
+pub fn draw_tabs(p: &mut Painter, full: RectF, order: &[PanelId], active: PanelId, marker: Option<Marker>, draw_dot: bool, hits: &mut Vec<HitRegion>) -> RectF {
     let (mut x, step) = row(full, order.len());
     let y = full.y + (TAB_ROW_HEIGHT - TAB_SIZE) / 2.0 + 4.0;
     let theme = p.theme.clone();
@@ -115,7 +123,7 @@ pub fn draw_tabs(p: &mut Painter, full: RectF, order: &[PanelId], active: PanelI
         let icon = RectF { h: TAB_SIZE - 6.0, ..r };
         p.icon(id.glyph(), icon, 15.0, color);
         p.light_as(RectF { x: icon.x + 1.0, w: icon.w - 2.0, ..icon }, TAB_LIGHT_R);
-        if selected {
+        if selected && draw_dot {
             let dot = marker.unwrap_or_else(|| Marker::resting(index));
             let center = left + (dot.slot + 0.5) * step;
             let w = 4.0 + 10.0 * dot.stretch;

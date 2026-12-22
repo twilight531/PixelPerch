@@ -7,6 +7,8 @@ const REACH: f32 = 2.0;
 /// One frame, and how much the effect comes or goes in it.
 pub const FRAME_MS: u32 = 15;
 const STEP: f32 = 0.125;
+/// Total duration of the zoom-in / zoom-out transition at normal pace (seconds).
+const DURATION_SECS: f32 = 0.12;
 /// How much thicker the dock gets with the effect fully in (DIP), so the
 /// largest icon keeps its room.
 const SWELL: f32 = 10.0;
@@ -59,6 +61,19 @@ impl Lens {
         let strength = if self.on { (self.strength + by).min(1.0) } else { (self.strength - by).max(0.0) };
         (self.strength != to).then_some(Lens { strength, ..self })
     }
+
+    /// Advances the lens by `dt_secs` of real elapsed time; `None` when settled.
+    /// Runs smoothly at any display refresh rate (60–360+ Hz).
+    pub fn step_dt(self, dt_secs: f32, pace: f32) -> Option<Lens> {
+        let to = if self.on { 1.0 } else { 0.0 };
+        if self.strength == to {
+            return None;
+        }
+        let dt = dt_secs.clamp(0.0, 0.05);
+        let by = dt / (DURATION_SECS * pace.max(0.1));
+        let strength = if self.on { (self.strength + by).min(1.0) } else { (self.strength - by).max(0.0) };
+        Some(Lens { strength, ..self })
+    }
 }
 
 #[cfg(test)]
@@ -103,5 +118,24 @@ mod tests {
         let steps = |pace| run(Lens { at: 0.0, strength: 0.0, on: true }, pace);
         assert_eq!(steps(1.5).0, 1.0);
         assert!(steps(1.5).1 > 8 && steps(0.6).1 < 8, "{:?} {:?}", steps(1.5), steps(0.6));
+    }
+
+    #[test]
+    fn step_dt_takes_the_same_wall_time_at_60hz_and_240hz() {
+        let run_hz = |hz: u32| {
+            let mut l = Lens { at: 0.0, strength: 0.0, on: true };
+            let dt = 1.0 / hz as f32;
+            let mut n = 0u32;
+            while let Some(next) = l.step_dt(dt, 1.0) {
+                l = next;
+                n += 1;
+            }
+            (l.strength, n as f32 * dt)
+        };
+        let (s60, t60) = run_hz(60);
+        let (s240, t240) = run_hz(240);
+        assert_eq!(s60, 1.0);
+        assert_eq!(s240, 1.0);
+        assert!((t60 - t240).abs() < 0.02, "60Hz={t60}s 240Hz={t240}s");
     }
 }

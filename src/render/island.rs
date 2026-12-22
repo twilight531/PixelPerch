@@ -51,6 +51,10 @@ pub struct IslandVisual {
     /// The thin scrollbar over a scrolling tab.
     bar: SpriteVisual,
     bar_geo: CompositionRoundedRectangleGeometry,
+    /// The active tab indicator dot, spring-animated by the compositor at native refresh rate.
+    tab_dot: SpriteVisual,
+    tab_dot_geo: CompositionRoundedRectangleGeometry,
+    tab_dot_on: bool,
     /// Whether the island is drawn (see `set_seen`).
     seen: bool,
     surface: CompositionDrawingSurface,
@@ -208,6 +212,14 @@ impl IslandVisual {
         follow_bar.SetReferenceParameter(&HSTRING::from("bar"), &bar)?;
         bar_geo.StartAnimation(&HSTRING::from("Size"), &follow_bar)?;
         bar_layer.Children()?.InsertAtTop(&bar)?;
+        let tab_dot = c.CreateSpriteVisual()?;
+        tab_dot.SetOpacity(0.0)?;
+        let tab_dot_geo = c.CreateRoundedRectangleGeometry()?;
+        tab_dot.SetClip(&c.CreateGeometricClipWithGeometry(&tab_dot_geo)?)?;
+        let follow_dot = c.CreateExpressionAnimationWithExpression(&HSTRING::from("dot.Size"))?;
+        follow_dot.SetReferenceParameter(&HSTRING::from("dot"), &tab_dot)?;
+        tab_dot_geo.StartAnimation(&HSTRING::from("Size"), &follow_dot)?;
+        bar_layer.Children()?.InsertAtTop(&tab_dot)?;
         kids.InsertAtTop(&bar_layer)?;
 
         let surface = dev.create_surface(1.0, 1.0)?;
@@ -242,6 +254,9 @@ impl IslandVisual {
             hl_on: false,
             bar,
             bar_geo,
+            tab_dot,
+            tab_dot_geo,
+            tab_dot_on: false,
             seen: true,
             surface,
             bars,
@@ -470,6 +485,35 @@ impl IslandVisual {
                 self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 1.0, fade_ms)?)?;
             }
             self.hl_on = true;
+        }
+        Ok(())
+    }
+
+    /// Moves the active tab indicator dot to `r` (physical px, from the content's
+    /// corner), springing smoothly via the compositor at native display refresh rate.
+    pub fn set_tab_dot(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba, animate: bool) -> Result<()> {
+        let c = &self.dev_compositor;
+        let Some(r) = r else {
+            if self.tab_dot_on {
+                self.tab_dot_on = false;
+                self.tab_dot.SetOpacity(0.0)?;
+            }
+            return Ok(());
+        };
+        self.tab_dot.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
+        self.tab_dot_geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+        let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
+        let size = Vector2 { x: r.w, y: r.h };
+        if self.tab_dot_on && animate {
+            self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off)?)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
+        } else {
+            self.tab_dot.SetOffset(off)?;
+            self.tab_dot.SetSize(size)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
+            self.tab_dot.SetOpacity(1.0)?;
+            self.tab_dot_on = true;
         }
         Ok(())
     }

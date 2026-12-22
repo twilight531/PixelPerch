@@ -285,6 +285,12 @@ pub struct Bar {
     pub hits: Vec<(RectF, BarHit)>,
     /// The icons' growth under the pointer.
     pub lens: Lens,
+    /// Display-synced frame pacer while the lens animates or tracks pointer moves.
+    pub lens_frames: Option<crate::ui::glide::Frames>,
+    /// Timestamp of the last lens frame step.
+    pub lens_last: Option<std::time::Instant>,
+    /// Coalesced pointer move waiting for the next VSync frame.
+    pub lens_dirty: bool,
     /// What was last drawn, to draw again as the icons grow.
     scene: Option<BarScene>,
     /// The part the highlight is on, to keep it there as the parts move.
@@ -468,6 +474,9 @@ impl Bar {
             hits: Vec::new(),
             hovered: None, moved: false,
             lens: Lens::default(),
+            lens_frames: None,
+            lens_last: None,
+            lens_dirty: false,
             scene: None,
             area,
             appbar: None,

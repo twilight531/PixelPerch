@@ -97,7 +97,7 @@ const GPU_CHECK_MS: u32 = 2000;
 /// The island has been closed for a while: spare memory goes back.
 const TIMER_REST: usize = 16;
 /// How long after it closes (and after the start).
-const REST_MS: u32 = 15_000;
+const REST_MS: u32 = 60_000;
 const ACCENT_WAIT_MS: u32 = 300;
 /// One-shot timer for the next synced lyric line on the closed island.
 const TIMER_LYRIC: usize = 18;
@@ -208,6 +208,8 @@ pub struct App {
     /// The wheel over the tabs (or sideways) going from tab to tab.
     tab_wheel: TabWheel,
     tab_slide: TabSlide,
+    /// Animate the compositor tab indicator dot on the next redraw (true on tab switch).
+    tab_dot_animate: bool,
     /// A finger on the open island, from touch-down to lift.
     touch: Option<TouchDrag>,
     /// The active panel follows the pointer until the button is up.
@@ -548,6 +550,7 @@ impl App {
             press: None,
             tab_wheel: TabWheel::default(),
             tab_slide: TabSlide::default(),
+            tab_dot_animate: false,
             touch: None,
             pressed_in: false,
             half_char: None,
@@ -904,6 +907,7 @@ impl App {
 
     /// Back to the closed island from a popup.
     fn close_popup(&mut self) {
+        let _ = self.visual.set_tab_dot(None, 0.0, self.cfg.current.active_theme().text, false);
         let _ = self.visual.fade_content(0.0, FADE_OUT_MS, 0);
         if let Err(e) = self.place(self.rest_size(), true) {
             log::debug(&format!("popup close failed: {e}"));
@@ -940,6 +944,7 @@ impl App {
         if !self.rest_changed() {
             return;
         }
+        let _ = self.visual.set_tab_dot(None, 0.0, self.cfg.current.active_theme().text, false);
         let _ = self.visual.fade_content(0.0, FADE_OUT_MS, 0);
         let _ = self.visual.set_bars(None);
         if let Err(e) = self.place(self.rest_size(), true) {
@@ -1100,7 +1105,7 @@ impl App {
             match size {
                 SizeClass::Expanded => {
                     p.keep_shapes();
-                    let area = draw_tabs(p, full, &order, order[active], marker, &mut hits);
+                    let area = draw_tabs(p, full, &order, order[active], marker, false, &mut hits);
                     if matches!(update::status(), Status::Ready(_)) {
                         draw_update(p, full, order.len(), &mut hits);
                     }
@@ -1158,6 +1163,15 @@ impl App {
         let seen = crate::ui::scroll::take();
         self.hits = hits;
         self.hover.set_shapes(shapes);
+        let animate_dot = std::mem::take(&mut self.tab_dot_animate);
+        if size == SizeClass::Expanded {
+            let d = crate::ui::tabs::dot_rect(full, order.len(), active);
+            let s = self.monitor.scale;
+            let px = RectF { x: d.x * s, y: d.y * s, w: d.w * s, h: d.h * s };
+            let _ = self.visual.set_tab_dot(Some(px), 2.0 * s, theme.text, animate_dot && crate::ui::hover::animations_on());
+        } else {
+            let _ = self.visual.set_tab_dot(None, 0.0, theme.text, false);
+        }
         // What is under a pointer that stands still may have changed.
         self.apply_hover();
         self.sync_scrollbar(seen, false);
@@ -1290,8 +1304,7 @@ impl App {
     /// Use the panel rate again as soon as the tab marker settles.
     fn update_tick(&self) {
         let want = if self.size == SizeClass::Expanded {
-            let panel = self.panels[self.active].tick_ms();
-            if self.tab_slide.running() { Some(panel.unwrap_or(16).min(16)) } else { panel }
+            self.panels[self.active].tick_ms()
         } else {
             None
         };
@@ -1372,10 +1385,12 @@ impl App {
             return;
         }
         self.tab_slide = TabSlide::default();
+        self.tab_dot_animate = false;
         // Reminders behind the one showing come once it is closed again.
         self.waiting.extend(self.popups.clear());
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
+            let _ = KillTimer(Some(self.hwnd()), TIMER_REST);
         }
         let _ = self.visual.set_content_opacity(0.0);
         let _ = self.visual.set_bars(None);
@@ -1483,9 +1498,7 @@ impl App {
         self.with_active(|p, ctx| p.on_close(ctx));
         self.glide = Default::default();
         self.stop_glide();
-        if !matches!(self.tab_drag, Some((_, _, true))) {
-            self.tab_slide.start(self.active, idx, Self::now_ms());
-        }
+        self.tab_dot_animate = !matches!(self.tab_drag, Some((_, _, true)));
         self.active = idx;
         self.with_active(|p, ctx| p.on_open(ctx));
         self.redraw();
@@ -1700,7 +1713,8 @@ impl App {
             | AppEvent::BluetoothConnected { .. }
             | AppEvent::BluetoothDisconnected { .. }
             | AppEvent::WifiChanged { .. }
-            | AppEvent::TrayChanged => {}
+            | AppEvent::TrayChanged
+            | AppEvent::Drives(_) => {}
         }
     }
 
@@ -1922,6 +1936,7 @@ impl App {
             self.redraw();
             let _ = self.visual.set_content_opacity(1.0);
         } else if self.size != SizeClass::Expanded {
+            let _ = self.visual.set_tab_dot(None, 0.0, self.cfg.current.active_theme().text, false);
             let _ = self.visual.fade_content(0.0, FADE_OUT_MS, 0);
             // Coming back from hidden: jump, don't animate from a stale shape.
             if let Err(e) = self.place(self.rest_size(), !was_hidden) {
@@ -2320,7 +2335,7 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd()), TIMER_REST);
                 }
                 if self.size != SizeClass::Expanded {
-                    self.dev.rest();
+                    self.dev.trim_idle();
                 }
                 Some(LRESULT(0))
             }

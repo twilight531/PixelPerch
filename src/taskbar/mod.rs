@@ -72,7 +72,7 @@ use windows::core::w;
 
 use crate::config::{BatteryOpens, Config, TaskbarCfg, Theme};
 use crate::controls::system::send_keys;
-use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_APPBAR, WM_APP_NET, WM_APP_NUMBER, WM_APP_PINS, WM_APP_TASKS};
+use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_APPBAR, WM_APP_FRAME, WM_APP_NET, WM_APP_NUMBER, WM_APP_PINS, WM_APP_TASKS};
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use crate::layout::RectI;
 use crate::log;
@@ -177,6 +177,8 @@ enum Deferred {
     Clock,
     /// A dock's resize animation ended (its raw HWND).
     AnimDone(isize),
+    /// A dock's VSync lens frame arrived while busy (its raw HWND).
+    LensFrame(isize),
     /// Windows reported a battery or power source change.
     Battery,
     /// The microphone was muted or unmuted, or is another one now.
@@ -380,6 +382,7 @@ fn run(job: Deferred) {
         Deferred::Shutdown => drop(slot.take()),
         Deferred::Clock => slot.iter_mut().for_each(Host::tick),
         Deferred::AnimDone(key) => slot.iter_mut().for_each(|h| h.on_anim_done(key)),
+        Deferred::LensFrame(key) => slot.iter_mut().for_each(|h| h.on_lens_frame_hwnd(key)),
         Deferred::Battery => slot.iter_mut().for_each(Host::refresh_battery),
         Deferred::Mic => slot.iter_mut().for_each(Host::refresh_mic),
         Deferred::Sound(now) => slot.iter_mut().for_each(|h| h.refresh_sound(now)),
@@ -508,6 +511,10 @@ pub fn route(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         if msg == WM_APP_ANIM_DONE {
             QUEUE.with_borrow_mut(|q| q.push_back(Deferred::AnimDone(hwnd.0 as isize)));
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_FRAME {
+            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::LensFrame(hwnd.0 as isize)));
             return Some(LRESULT(0));
         }
         if msg == WM_POWERBROADCAST && wp.0 as u32 == PBT_POWERSETTINGCHANGE {
@@ -1163,7 +1170,7 @@ impl Host {
     }
 
     /// The pointer is at `at` (px along dock `i`), or has left it: the icons
-    /// grow or shrink.
+    /// grow or shrink on display VSync (`WM_APP_FRAME`), coalescing raw mouse moves.
     fn move_lens(&mut self, i: usize, at: Option<i32>) {
         let b = &mut self.bars[i];
         if b.hiding.place() != Place::Out {
@@ -1178,33 +1185,53 @@ impl Host {
         }
         let turned = next.on != b.lens.on;
         b.lens = next;
-        if turned {
-            unsafe {
-                SetTimer(Some(b.hwnd), TIMER_LENS, lens::FRAME_MS, None);
-            }
+        b.lens_dirty = true;
+        if turned && next.on {
             // Come in over a gap between buttons, no part armed the leave
             // message: without it the dock stayed swollen against the
             // windows above it (#37) and kept a stale highlight.
-            if next.on {
-                track_leave(b.hwnd, TME_LEAVE);
-            }
-        } else if next.step(self.cfg.speed.pace()).is_none() {
-            // Still coming in, the timer paints it.
-            self.bars[i].repaint(&self.dev, &self.text, &self.theme);
+            track_leave(b.hwnd, TME_LEAVE);
+        }
+        if b.lens_frames.is_none() {
+            b.lens_last = Some(std::time::Instant::now());
+            b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
+        }
+    }
+
+    fn on_lens_frame_hwnd(&mut self, key: isize) {
+        if let Some(i) = self.bars.iter().position(|b| b.hwnd.0 as isize == key) {
+            self.on_lens_frame(i);
+        }
+    }
+
+    fn on_lens_frame(&mut self, i: usize) {
+        let now = std::time::Instant::now();
+        let b = &mut self.bars[i];
+        if let Some(f) = &b.lens_frames {
+            f.done();
+        }
+        if b.hiding.place() != Place::Out {
+            b.lens_frames = None;
+            b.lens_last = None;
+            b.lens_dirty = false;
+            return;
+        }
+        let dt = b.lens_last.replace(now).map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f32());
+        let pace = self.cfg.speed.pace();
+        if let Some(l) = b.lens.step_dt(dt, pace) {
+            b.lens = l;
+            b.lens_dirty = false;
+            b.draw_lens(&self.dev, &self.text, &self.theme);
+        } else if std::mem::take(&mut b.lens_dirty) {
+            b.repaint(&self.dev, &self.text, &self.theme);
+        } else {
+            b.lens_frames = None;
+            b.lens_last = None;
         }
     }
 
     fn on_lens_timer(&mut self, i: usize) {
-        let out = self.bars[i].hiding.place() == Place::Out;
-        match self.bars[i].lens.step(self.cfg.speed.pace()).filter(|_| out) {
-            Some(l) => {
-                self.bars[i].lens = l;
-                self.bars[i].draw_lens(&self.dev, &self.text, &self.theme);
-            }
-            None => unsafe {
-                let _ = KillTimer(Some(self.bars[i].hwnd), TIMER_LENS);
-            },
-        }
+        self.on_lens_frame(i);
     }
 
     /// Runs `f` on the task list and redraws when a button changed (a title
@@ -1359,6 +1386,7 @@ impl Host {
             WM_TIMER if wp.0 == peekbar::TIMER_PEEK => self.on_peek_timer(i),
             WM_TIMER if wp.0 == peekbar::TIMER_AIM => self.on_aim_timer(i),
             WM_TIMER if wp.0 == TIMER_LENS => self.on_lens_timer(i),
+            WM_APP_FRAME => self.on_lens_frame(i),
             WM_APP_NUMBER => self.on_number(wp.0, lp.0 != 0),
             WM_APP_PINS => self.on_windows_pins(),
             WM_APP_NET => self.on_net_changed(),

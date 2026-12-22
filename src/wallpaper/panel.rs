@@ -384,9 +384,15 @@ impl Panel for WallPanel {
     }
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
-        // The pictures are read again when next opened.
         self.open.store(false, Ordering::Relaxed);
-        self.thumbs = HashMap::new();
+        // Keep decoded thumbnails cached across tab switches; trim only if large.
+        if self.thumbs.len() > 64 {
+            let excess = self.thumbs.len() - 64;
+            let keys: Vec<_> = self.thumbs.keys().take(excess).cloned().collect();
+            for k in keys {
+                self.thumbs.remove(&k);
+            }
+        }
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {

@@ -393,7 +393,10 @@ impl Panel for WidgetsPanel {
     fn on_open(&mut self, ctx: &mut Ctx) {
         self.follow(ctx);
         self.ask(ctx);
-        self.drives = drives::read();
+        let tx = ctx.tx.clone();
+        let _ = std::thread::Builder::new().name("drives".into()).spawn(move || {
+            tx.send(AppEvent::Drives(drives::read()));
+        });
     }
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
@@ -472,6 +475,14 @@ impl Panel for WidgetsPanel {
                     Err(t) => self.trouble = Some(*t),
                 }
                 true
+            }
+            AppEvent::Drives(list) => {
+                if self.drives != *list {
+                    self.drives = list.clone();
+                    true
+                } else {
+                    false
+                }
             }
             AppEvent::TimerEnded(run) => {
                 let Some(t) = self.timer.ended(*run) else { return false };
