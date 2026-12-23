@@ -49,20 +49,82 @@ pub fn named_in(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     (all, with_accent)
 }
 
-/// Gives the themes that don't choose an accent Windows' colour, adjusted so
-/// it reads on their background.
-pub fn apply(cfg: &mut Config, text: &str) {
-    if !cfg.general.windows_accent {
-        return;
+/// Parses a `"#RRGGBB"` or `"RRGGBB"` hex colour string.
+pub fn parse_hex_rgb(s: &str) -> Option<Rgba> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    let Some(windows) = kept() else { return };
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Rgba(r, g, b, 0xFF))
+}
+
+/// Formats `c` as `"#RRGGBB"`.
+pub fn format_hex_rgb(c: Rgba) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
+/// Converts HSV (`h` in 0..360, `s` & `v` in 0..=1) to opaque `Rgba`.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Rgba {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Rgba(((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8, 0xFF)
+}
+
+/// Extracts approximate hue (`0..360`) from `c`.
+pub fn rgb_to_hue(c: Rgba) -> f32 {
+    let (r, g, b) = (f32::from(c.0) / 255.0, f32::from(c.1) / 255.0, f32::from(c.2) / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d < 1e-5 {
+        return 0.0;
+    }
+    let h = if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    h.rem_euclid(360.0)
+}
+
+/// Gives themes the custom palette accent (`general.accent_color`) if set,
+/// otherwise Windows' accent colour (`general.windows_accent`), adjusted so
+/// it stays readable on both light and dark backgrounds.
+pub fn apply(cfg: &mut Config, text: &str) {
+    let custom = parse_hex_rgb(&cfg.general.accent_color);
+    let chosen_base = match custom {
+        Some(c) => Some((c, true)),
+        None if cfg.general.windows_accent => kept().map(|c| (c, false)),
+        None => None,
+    };
+    let Some((base, is_custom)) = chosen_base else { return };
     let (own, own_accent) = named_in(text);
     for (name, theme) in cfg.themes.iter_mut() {
-        // The wallpaper's accent comes from the picture. A built-in theme that
-        // has its own accent isn't the default cyan, so it is left alone too.
-        let chooses = own_accent.contains(name) || name == WALLPAPER_THEME || (!own.contains(name) && theme.accent != ACCENT);
-        if !chooses {
-            theme.accent = readable_on(windows, theme.tint);
+        // Wallpaper derives its accent from the desktop picture; user-defined
+        // themes with an explicit `accent` line keep their own.
+        if own_accent.contains(name) || name == WALLPAPER_THEME {
+            continue;
+        }
+        // Custom palette applies to all built-in themes (including `system`,
+        // `glass`, `light`, `ocean`, etc.); Windows accent applies to neutral ones.
+        let chooses_own = !is_custom && !own.contains(name) && theme.accent != ACCENT;
+        if !chooses_own {
+            theme.accent = readable_on(base, theme.tint);
         }
     }
 }

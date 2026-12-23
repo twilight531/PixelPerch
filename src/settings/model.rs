@@ -34,6 +34,8 @@ pub enum Control {
     Panel(&'static str),
     /// Theme cards with colour swatches (top-level `theme`).
     Themes,
+    /// Interactive accent colour swatch row + rainbow hue bar (`general.accent_color`).
+    AccentPalette,
     /// Apps whose copies the clipboard skips, as chips; × keeps them again.
     Skipped,
     /// Muted apps as chips; × unmutes.
@@ -82,6 +84,7 @@ impl Control {
         matches!(
             self,
             Control::Themes
+                | Control::AccentPalette
                 | Control::Muted
                 | Control::Skipped
                 | Control::DataFolder
@@ -241,6 +244,11 @@ pub fn pages() -> Vec<Page> {
                     k!("Windows accent colour"),
                     k!("Themes without an accent of their own use it, and follow when it changes"),
                     toggle("general", "windows_accent", |c| c.general.windows_accent),
+                ),
+                row(
+                    if crate::i18n::current().locale().starts_with("zh") { "主题强调色" } else { "Accent colour" },
+                    if crate::i18n::current().locale().starts_with("zh") { "自定义按钮、进度条和指示条的强调色（自动适配亮/暗模式对比度）" } else { "Custom accent colour (auto-adjusted for light & dark readability)" },
+                    Control::AccentPalette,
                 ),
                 row(
                     k!("Opacity"),
