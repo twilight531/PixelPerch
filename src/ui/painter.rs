@@ -149,6 +149,7 @@ struct NewFont {
 // SAFETY: the name is a static string.
 unsafe impl Sync for NewFont {}
 
+static SARASA_FONT: NewFont = NewFont { name: w!("Sarasa UI SC"), here: OnceLock::new() };
 static TEXT_FONT: NewFont = NewFont { name: w!("Segoe UI Variable Text"), here: OnceLock::new() };
 static ICON_FONT: NewFont = NewFont { name: w!("Segoe Fluent Icons"), here: OnceLock::new() };
 
@@ -211,6 +212,7 @@ impl Painter<'_> {
             return Some(f.clone());
         }
         let family = match fam {
+            Family::Text if *SARASA_FONT.here.get_or_init(|| has_font(self.dwrite, SARASA_FONT.name)) => SARASA_FONT.name,
             Family::Text if self.has(&TEXT_FONT) => TEXT_FONT.name,
             Family::Text => w!("Segoe UI"),
             Family::Icon if self.has(&ICON_FONT) => ICON_FONT.name,
