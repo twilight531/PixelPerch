@@ -104,8 +104,6 @@ enum Hit {
     Slider(usize, RectF),
     Panel(&'static str, bool),
     Theme(String),
-    AccentColor(String),
-    HueBar(RectF),
     Unmute(String),
     /// Keep the clipboard copies of this app again.
     Unskip(String),
@@ -160,8 +158,6 @@ struct View {
     scroll: f32,
     /// Slider being dragged: (row index, track, value shown).
     drag: Option<(usize, RectF, f32)>,
-    /// Rainbow hue bar being dragged: (track rect, live colour).
-    hue_drag: Option<(RectF, Rgba)>,
     /// Whose steps "Your calendars" shows.
     provider: usize,
     /// What the last Paste link found wrong.
@@ -349,7 +345,7 @@ impl Win {
             content,
             surface,
             text: TextCache::default(),
-            view: View { pages: pages(), page: 0, cfg: read_config(), scroll: 0.0, drag: None, hue_drag: None, provider: 0, apps_said: None, unsaved: None, ptr: Pointer::default(), size: (0.0, 0.0), flip: None },
+            view: View { pages: pages(), page: 0, cfg: read_config(), scroll: 0.0, drag: None, provider: 0, apps_said: None, unsaved: None, ptr: Pointer::default(), size: (0.0, 0.0), flip: None },
             hits: Vec::new(),
             finger: None,
             tracking: false,
@@ -419,12 +415,12 @@ impl Win {
             // Taken away (Alt+Tab, a dialog): no button-up follows.
             WM_CAPTURECHANGED => {
                 self.finger = None;
-                if self.view.drag.is_some() || self.view.hue_drag.is_some() {
+                if self.view.drag.is_some() {
                     self.on_drag_end();
                 }
             }
-            WM_MOUSEMOVE if self.view.drag.is_some() || self.view.hue_drag.is_some() => self.on_drag(self.dip(lparam).0),
-            WM_LBUTTONUP if self.view.drag.is_some() || self.view.hue_drag.is_some() => self.on_drag_end(),
+            WM_MOUSEMOVE if self.view.drag.is_some() => self.on_drag(self.dip(lparam).0),
+            WM_LBUTTONUP if self.view.drag.is_some() => self.on_drag_end(),
             WM_MOUSEMOVE => self.on_hover(self.dip(lparam), wparam.0 & MK_LBUTTON != 0),
             WM_LBUTTONUP => {
                 if self.view.ptr.down {
@@ -553,7 +549,7 @@ impl Win {
     }
 
     fn redraw(&mut self) {
-        let accent = self.view.hue_drag.map_or(self.view.cfg.active_theme().accent, |(_, c)| c);
+        let accent = self.view.cfg.active_theme().accent;
         let theme = Theme { text: WHITE, subtext: faint(0x9E), accent: Rgba(accent.0, accent.1, accent.2, 0xFF), ..Theme::default() };
         let mut hits = Vec::new();
         let surface = self.surface.clone();
@@ -615,16 +611,6 @@ impl Win {
                 self.write_all("", &[("panels", &toml_array(&list)), ("panels_version", &config::PANELS_VERSION.to_string())]);
             }
             Hit::Theme(name) => self.write("", "theme", &toml_string(&name)),
-            Hit::AccentColor(hex) => self.write("general", "accent_color", &toml_string(&hex)),
-            Hit::HueBar(track) => {
-                let c = hue_bar_color(x, track);
-                self.view.hue_drag = Some((track, c));
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
-                self.redraw();
-                return;
-            }
             Hit::Language(code) => self.write("general", "language", &toml_string(code)),
             Hit::Unmute(app) => {
                 let list: Vec<String> = self.view.cfg.notifications.muted_apps.iter().filter(|a| **a != app).cloned().collect();
@@ -716,12 +702,6 @@ impl Win {
     }
 
     fn on_drag(&mut self, x: f32) {
-        if let Some((track, _)) = self.view.hue_drag {
-            let c = hue_bar_color(x, track);
-            self.view.hue_drag = Some((track, c));
-            self.redraw();
-            return;
-        }
         let Some((i, track, _)) = self.view.drag else { return };
         let Some((_, _, min, max, step)) = self.view.slider_of(i) else { return };
         let v = slider_value((x - track.x) / track.w, min, max, step);
@@ -732,18 +712,11 @@ impl Win {
     fn on_drag_end(&mut self) {
         // Taken before letting go, which runs WM_CAPTURECHANGED at once.
         let drag = self.view.drag.take();
-        let hue = self.view.hue_drag.take();
         unsafe {
             let _ = ReleaseCapture();
         }
         // A finger leaves nothing under it to light up.
         self.view.ptr = if touch::from_finger() { Pointer::default() } else { Pointer { down: false, ..self.view.ptr } };
-        if let Some((_, c)) = hue {
-            let hex = config::accent::format_hex_rgb(c);
-            self.write("general", "accent_color", &toml_string(&hex));
-            self.redraw();
-            return;
-        }
         let Some((i, _, v)) = drag else { return };
         if let Some((t, k, _, _, step)) = self.view.slider_of(i) {
             self.write(t, k, &slider_toml(v, step));
@@ -958,7 +931,6 @@ impl View {
             }
             Control::Slider { .. } => self.draw_slider(p, right, cy, i, row, hits),
             Control::Themes => self.draw_themes(p, r, hits),
-            Control::AccentPalette => self.draw_accent_palette(p, r, hits),
             Control::Muted => {
                 let hint = tr("None. Use the bell-off button on a notification to mute its app.");
                 self.draw_chips(p, r, &self.cfg.notifications.muted_apps, hint, Hit::Unmute, hits);
@@ -1016,72 +988,6 @@ impl View {
         let st = TextStyle { size: 12.0, color: faint(0xC8), align: Align::Right, mono: true, ..TextStyle::default() };
         p.text(&format!("{}{unit}", slider_toml(v, *step)), RectF { x: track.x - VALUE_W, y: cy - 9.0, w: VALUE_W - 16.0, h: 18.0 }, &st);
         hits.push((hit, Hit::Slider(i, track)));
-    }
-
-    fn draw_accent_palette(&self, p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
-        const PRESETS: [&str; 10] = [
-            "#2BE4EA", "#0A84FF", "#5E5CE6", "#BF5AF2", "#FF375F",
-            "#FF453A", "#FF9F0A", "#FFD60A", "#30D158", "#66D4CF",
-        ];
-        let zh = crate::i18n::current().locale().starts_with("zh");
-        let cur_hex = self.cfg.general.accent_color.trim();
-        let live = self.hue_drag.map(|(_, c)| c).or_else(|| config::accent::parse_hex_rgb(cur_hex));
-
-        // Row 1: "Default" reset chip + 10 preset colour dots.
-        let row1_y = r.y + 62.0;
-        let def_rect = RectF { x: r.x + INSET, y: row1_y, w: 54.0, h: 26.0 };
-        widgets::chip(p, &self.ptr, def_rect, if zh { "默认" } else { "Default" }, None, live.is_none());
-        hits.push((def_rect, Hit::AccentColor(String::new())));
-
-        let mut x = def_rect.x + def_rect.w + 12.0;
-        let cy = row1_y + 13.0;
-        let dot_r = 10.5_f32;
-        for hex in PRESETS {
-            let Some(col) = config::accent::parse_hex_rgb(hex) else { continue };
-            let hit_r = RectF { x: x - 2.0, y: cy - dot_r - 2.0, w: (dot_r + 2.0) * 2.0, h: (dot_r + 2.0) * 2.0 };
-            let selected = live.is_some_and(|c| c == col);
-            let look = self.ptr.look(hit_r);
-            if selected {
-                p.circle(x + dot_r, cy, dot_r + 3.0, WHITE);
-            } else if look != Look::Idle {
-                p.circle(x + dot_r, cy, dot_r + 2.5, lit(0x60, look));
-            }
-            p.circle(x + dot_r, cy, dot_r, col);
-            hits.push((hit_r, Hit::AccentColor(hex.to_string())));
-            x += dot_r * 2.0 + 10.0;
-        }
-
-        // Row 2: full-spectrum interactive rainbow hue bar + live hex readout.
-        let bar_y = r.y + 104.0;
-        let bar_h = 14.0;
-        let hex_w = 88.0;
-        let bar_w = (r.w - 2.0 * INSET - hex_w).max(120.0);
-        let bar = RectF { x: r.x + INSET, y: bar_y, w: bar_w, h: bar_h };
-        let steps = 48usize;
-        let sw = bar_w / steps as f32;
-        for i in 0..steps {
-            let h = i as f32 / steps as f32 * 360.0;
-            let c = config::accent::hsv_to_rgb(h, 0.82, 0.96);
-            let seg = RectF { x: bar.x + i as f32 * sw, y: bar.y, w: sw + 0.8, h: bar_h };
-            let rad = if i == 0 || i + 1 == steps { bar_h / 2.0 } else { 0.0 };
-            p.round_rect(seg, rad, c);
-        }
-        p.round_rect_stroke(bar, bar_h / 2.0, 1.0, faint(0x30));
-
-        // Thumb at current accent hue.
-        let shown = live.unwrap_or(self.cfg.active_theme().accent);
-        let hue_t = (config::accent::rgb_to_hue(shown) / 360.0).clamp(0.0, 1.0);
-        let tx = bar.x + hue_t * bar.w;
-        let ty = bar.y + bar.h / 2.0;
-        p.circle(tx, ty, 9.5, WHITE);
-        p.circle(tx, ty, 6.5, shown);
-        let bar_hit = RectF { x: bar.x - 6.0, y: bar.y - 6.0, w: bar.w + 12.0, h: bar.h + 12.0 };
-        hits.push((bar_hit, Hit::HueBar(bar)));
-
-        // Hex label on the right.
-        let hex_text = config::accent::format_hex_rgb(shown);
-        let st = TextStyle { size: 12.0, color: faint(0xC8), align: Align::Right, mono: true, ..TextStyle::default() };
-        p.text(&hex_text, RectF { x: bar.x + bar.w + 8.0, y: bar_y - 2.0, w: hex_w - 8.0, h: 18.0 }, &st);
     }
 
     fn draw_themes(&self, p: &mut Painter, r: RectF, hits: &mut Vec<(RectF, Hit)>) {
@@ -1262,15 +1168,9 @@ fn themes_in_row(w: f32) -> usize {
     ((w - 2.0 * INSET + SWATCH_GAP) / (SWATCH_W + SWATCH_GAP)).max(1.0) as usize
 }
 
-fn hue_bar_color(x: f32, track: RectF) -> Rgba {
-    let t = ((x - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
-    config::accent::hsv_to_rgb(t * 359.0, 0.82, 0.96)
-}
-
 fn row_height(r: &Row, w: f32, cfg: &Config) -> f32 {
     match r.control {
         Control::Themes => 66.0 + cfg.themes.len().div_ceil(themes_in_row(w)) as f32 * SWATCH_STEP,
-        Control::AccentPalette => 138.0,
         Control::AiAssistants => apps::assistants_height(cfg, w),
         Control::AiAdd => apps::add_height(cfg, w),
         Control::Player => apps::player_height(cfg, w),
@@ -1480,7 +1380,7 @@ mod tests {
     fn view(title: &str, ptr: Pointer) -> View {
         let pages = pages();
         let page = pages.iter().position(|p| p.title == title).expect("page");
-        let mut v = View { pages, page, cfg: Config::default(), scroll: 0.0, drag: None, hue_drag: None, provider: 0, apps_said: None, unsaved: None, ptr, size: (W, H), flip: None };
+        let mut v = View { pages, page, cfg: Config::default(), scroll: 0.0, drag: None, provider: 0, apps_said: None, unsaved: None, ptr, size: (W, H), flip: None };
         v.clamp_scroll();
         v
     }
