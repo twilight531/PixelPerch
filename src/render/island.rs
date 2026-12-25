@@ -20,10 +20,14 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     AnimationIterationBehavior, CompositionBatchTypes, CompositionBorderMode, CompositionBrush, CompositionDrawingSurface, CompositionPropertySet,
-    CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
+    CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+    Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1DeviceContext};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{HSTRING, Interface, Result};
 
@@ -36,11 +40,20 @@ use crate::render::shoulder::{Edge, Shoulders};
 const SPRING_DAMPING: f32 = 0.82;
 const SPRING_PERIOD_100NS: i64 = 450_000; // 45 ms
 
+/// Transparent outer margin (DIP) reserved around floating windows that enable
+/// the dual-falloff SDF drop shadow (`enable_shadow`).
+pub const SHADOW_PAD_DIP: f32 = 20.0;
+
 pub struct IslandVisual {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
+    /// Dual-layer SDF nine-grid drop shadow behind `island` (enabled on floating surfaces).
+    shadow: SpriteVisual,
     island: ContainerVisual,
     geometry: CompositionRoundedRectangleGeometry,
+    /// Hardware-vector 1px gradient glass rim outside `island`'s clip.
+    rim: ShapeVisual,
+    rim_shape: CompositionSpriteShape,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     content: SpriteVisual,
@@ -92,6 +105,26 @@ pub struct IslandVisual {
 
 fn color(c: Rgba) -> Color {
     Color { A: c.3, R: c.0, G: c.1, B: c.2 }
+}
+
+/// Dual-falloff SDF rounded-rectangle shadow (soft ambient + tight contact),
+/// ported from `fursonek/smooth` (`crates/compose`, MIT/Apache-2.0).
+fn sdf_shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+    let half = n as f32 / 2.0;
+    let edge = half - reach;
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+            let (qx, qy) = (px - edge + corner, py - edge + corner);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
+            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+            out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+        }
+    }
+    out
 }
 
 /// The closed island's fade when it is hidden, and back.
@@ -179,12 +212,26 @@ impl IslandVisual {
         root.SetBorderMode(CompositionBorderMode::Soft)?;
         target.SetRoot(&root)?;
 
+        let shadow = c.CreateSpriteVisual()?;
+        shadow.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&shadow)?;
+
         let island = c.CreateContainerVisual()?;
         island.SetBorderMode(CompositionBorderMode::Soft)?;
         let geometry = c.CreateRoundedRectangleGeometry()?;
         let clip = c.CreateGeometricClipWithGeometry(&geometry)?;
         island.SetClip(&clip)?;
         root.Children()?.InsertAtTop(&island)?;
+
+        // Hardware-vector 1px gradient glass specular rim outside `island`'s clip.
+        let rim = c.CreateShapeVisual()?;
+        rim.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+        rim.SetBorderMode(CompositionBorderMode::Soft)?;
+        let rim_geo = c.CreateRoundedRectangleGeometry()?;
+        let rim_shape = c.CreateSpriteShapeWithGeometry(&rim_geo)?;
+        rim_shape.SetStrokeThickness(1.0)?;
+        rim.Shapes()?.Append(&rim_shape)?;
+        root.Children()?.InsertAtTop(&rim)?;
 
         let full = Vector2 { x: 1.0, y: 1.0 };
         let backdrop = c.CreateSpriteVisual()?;
@@ -255,6 +302,17 @@ impl IslandVisual {
         follow_r.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
         geometry.StartAnimation(&HSTRING::from("CornerRadius"), &follow_r)?;
 
+        // Lock the 1px vector rim right onto `island`'s snapped pixels (inset 0.5px).
+        let rim_off = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(island.Offset.X + 0.5, island.Offset.Y + 0.5)"))?;
+        rim_off.SetReferenceParameter(&HSTRING::from("island"), &island)?;
+        rim_geo.StartAnimation(&HSTRING::from("Offset"), &rim_off)?;
+        let rim_sz = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(Max(island.Size.X - 1.0, 0.0), Max(island.Size.Y - 1.0, 0.0))"))?;
+        rim_sz.SetReferenceParameter(&HSTRING::from("island"), &island)?;
+        rim_geo.StartAnimation(&HSTRING::from("Size"), &rim_sz)?;
+        let rim_rad = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(Max(m.radius.X - 0.5, 0.0), Max(m.radius.Y - 0.5, 0.0))"))?;
+        rim_rad.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
+        rim_geo.StartAnimation(&HSTRING::from("CornerRadius"), &rim_rad)?;
+
         let shoulders = Shoulders::new(c, &dev.d2d_factory, &root, &island)?;
         let anchor = c.CreatePropertySet()?;
         anchor.InsertVector3(&HSTRING::from("at"), Vector3::default())?;
@@ -268,8 +326,11 @@ impl IslandVisual {
         Ok(Self {
             _target: target,
             root,
+            shadow,
             island,
             geometry,
+            rim,
+            rim_shape,
             backdrop,
             tint,
             content,
@@ -329,6 +390,17 @@ impl IslandVisual {
 
     pub fn set_theme(&mut self, t: &Theme) -> Result<()> {
         let c = &self.dev_compositor;
+        let is_light = (u16::from(t.tint.0) + u16::from(t.tint.1) + u16::from(t.tint.2)) > 384;
+        // Vertical gradient specular rim (bright top edge -> soft 30% bottom edge, smooth-style).
+        let rim_top = if is_light { Rgba(0xFF, 0xFF, 0xFF, 0xCC) } else { Rgba(0xFF, 0xFF, 0xFF, 0x38) };
+        let rim_bot = Rgba(rim_top.0, rim_top.1, rim_top.2, (f32::from(rim_top.3) * 0.30).round() as u8);
+        let rim_grad = c.CreateLinearGradientBrush()?;
+        rim_grad.SetStartPoint(Vector2 { x: 0.0, y: 0.0 })?;
+        rim_grad.SetEndPoint(Vector2 { x: 0.0, y: 1.0 })?;
+        rim_grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(rim_top))?)?;
+        rim_grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(rim_bot))?)?;
+        self.rim_shape.SetStrokeBrush(&rim_grad)?;
+
         match t.backdrop {
             // No blur behind (transparency effects off, or Windows 10): show
             // the desktop through a denser tint instead.
@@ -339,12 +411,28 @@ impl IslandVisual {
                 self.shoulders.set_brushes(&tint, None)?;
             }
             Backdrop::Glass => {
-                let is_light = (u16::from(t.tint.0) + u16::from(t.tint.1) + u16::from(t.tint.2)) > 384;
                 let back: CompositionBrush = super::acrylic::create_backdrop(c, is_light)?;
-                let tint: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
+                // Vertical gradient tint: slightly lighter top -> deeper bottom for glass depth.
+                let (top_c, bot_c) = if is_light {
+                    (
+                        Rgba(t.tint.0.saturating_add(8), t.tint.1.saturating_add(8), t.tint.2.saturating_add(8), t.tint.3.saturating_add(12)),
+                        Rgba(t.tint.0.saturating_sub(8), t.tint.1.saturating_sub(8), t.tint.2.saturating_sub(8), t.tint.3.saturating_sub(10)),
+                    )
+                } else {
+                    (
+                        Rgba(t.tint.0.saturating_add(14), t.tint.1.saturating_add(14), t.tint.2.saturating_add(16), t.tint.3),
+                        Rgba(t.tint.0.saturating_sub(6), t.tint.1.saturating_sub(6), t.tint.2.saturating_sub(6), t.tint.3.saturating_add(12)),
+                    )
+                };
+                let tint_grad = c.CreateLinearGradientBrush()?;
+                tint_grad.SetStartPoint(Vector2 { x: 0.0, y: 0.0 })?;
+                tint_grad.SetEndPoint(Vector2 { x: 0.0, y: 1.0 })?;
+                tint_grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(top_c))?)?;
+                tint_grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(bot_c))?)?;
+                let tint_flat: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
                 self.backdrop.SetBrush(&back)?;
-                self.tint.SetBrush(&tint)?;
-                self.shoulders.set_brushes(&back, Some(&tint))?;
+                self.tint.SetBrush(&tint_grad)?;
+                self.shoulders.set_brushes(&back, Some(&tint_flat))?;
             }
             Backdrop::Solid => {
                 let back: CompositionBrush = c.CreateColorBrushWithColor(color(t.tint))?.cast()?;
@@ -354,6 +442,64 @@ impl IslandVisual {
             }
         }
         Ok(())
+    }
+
+    /// Enables a `smooth`-style dual-falloff SDF nine-grid drop shadow behind `island`.
+    /// Call on floating surfaces whose window reserves `SHADOW_PAD_DIP` around `island`.
+    pub fn enable_shadow(&mut self, dev: &RenderDevice, scale: f32, is_light: bool) -> Result<()> {
+        let c = &self.dev_compositor;
+        let reach = (SHADOW_PAD_DIP * scale).round().max(8.0);
+        let corner = (14.0 * scale).round().max(4.0);
+        let inset = reach + corner;
+        let n = (inset * 2.0) as u32 + 2;
+        let strength = if is_light { 0.28 } else { 0.48 };
+        let px = sdf_shadow_pixels(n, reach, corner, strength);
+
+        let surf = dev.create_surface(n as f32, n as f32)?;
+        unsafe {
+            let interop: ICompositionDrawingSurfaceInterop = surf.cast()?;
+            let mut offset = POINT::default();
+            let ctx: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+            ctx.Clear(None);
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let bmp = ctx.CreateBitmap(D2D_SIZE_U { width: n, height: n }, Some(px.as_ptr().cast()), n * 4, &props)?;
+            let dst = D2D_RECT_F {
+                left: offset.x as f32,
+                top: offset.y as f32,
+                right: offset.x as f32 + n as f32,
+                bottom: offset.y as f32 + n as f32,
+            };
+            ctx.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            interop.EndDraw()?;
+        }
+
+        let sb = c.CreateSurfaceBrushWithSurface(&surf)?;
+        sb.SetStretch(CompositionStretch::Fill)?;
+        let nine = c.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        nine.SetSource(&sb)?;
+        self.shadow.SetBrush(&nine)?;
+
+        let drop_y = (reach * 0.18).round();
+        let off = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!(
+            "Vector3(island.Offset.X - {reach}, island.Offset.Y - {reach} + {drop_y}, 0)"
+        )))?;
+        off.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+        self.shadow.StartAnimation(&HSTRING::from("Offset"), &off)?;
+
+        let sz = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!(
+            "Vector2(island.Size.X + {}, island.Size.Y + {})",
+            reach * 2.0,
+            reach * 2.0
+        )))?;
+        sz.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+        self.shadow.StartAnimation(&HSTRING::from("Size"), &sz)?;
+        self.shadow.SetIsVisible(true)
     }
 
     /// Shows or hides the whole island (fullscreen apps, tray "Pause").
@@ -419,6 +565,7 @@ impl IslandVisual {
         let off3 = Vector3 { x: offset.x, y: offset.y, z: 0.0 };
         let sh = if hang.is_some() { shoulder.round() } else { 0.0 };
         self.shoulders.set_size(hang.unwrap_or(Edge::Top), sh)?;
+        self.rim.SetIsVisible(hang.is_none() && rad > 0.0)?;
         self.bind_body_clip(hang, sh)?;
         let snap = std::mem::take(&mut self.snap_content);
         if self.content_from_island {

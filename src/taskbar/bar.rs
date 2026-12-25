@@ -597,15 +597,44 @@ impl Bar {
         Ok(bar)
     }
 
+    /// Transparent shadow padding (px) around floating island docks.
+    pub fn shadow_pad_px(&self) -> i32 {
+        if self.hang.is_none() && !self.full {
+            (crate::render::island::SHADOW_PAD_DIP * self.monitor.scale).round() as i32
+        } else {
+            0
+        }
+    }
+
+    fn padded(&self, r: RectI) -> RectI {
+        let p = self.shadow_pad_px();
+        if p == 0 {
+            r
+        } else {
+            RectI { left: r.left - p, top: r.top - p, right: r.right + p, bottom: r.bottom + p }
+        }
+    }
+
+    /// True if screen point `(sx, sy)` falls inside the transparent shadow halo
+    /// outside the logical dock glass rect (should be click-through).
+    pub fn is_shadow_margin(&self, sx: i32, sy: i32) -> bool {
+        if self.shadow_pad_px() == 0 || self.hiding.place() != Place::Out {
+            return false;
+        }
+        let Some(d) = self.dock else { return false };
+        sx < d.left || sx >= d.right || sy < d.top || sy >= d.bottom
+    }
+
     /// Takes the dock's strip on its monitor's edge (again after a monitor
     /// change) and puts a drawn dock back in the middle of it.
     pub fn place(&mut self, dev: &RenderDevice) -> Result<()> {
         let s = self.monitor.scale;
         self.area = geometry::reserve_rect(self.monitor.rect, s, self.thick + rest_swell(), self.edge_gap(), self.side);
-        // One surface big enough for any size the dock can take.
+        // One surface big enough for any size the dock can take (including shadow pad).
         let more = (Lens::full(0.0).swell() * s).ceil();
+        let pad = (self.shadow_pad_px() * 2) as f32;
         let (mw, mh) = if self.side.is_vertical() { (more, 0.0) } else { (0.0, more) };
-        self.visual.resize_content(dev, self.area.width() as f32 + mw, self.area.height() as f32 + mh)?;
+        self.visual.resize_content(dev, self.area.width() as f32 + mw + pad, self.area.height() as f32 + mh + pad)?;
         if self.dock.is_some() {
             self.lens = Lens::default();
             let dock = self.dock_for(self.parts.len, rest_swell());
@@ -684,7 +713,10 @@ impl Bar {
     }
 
     /// Lets the window take the pointer on `dock` only (or on all of it).
+    /// Skipped when a floating shadow pad is active (`WM_NCHITTEST` handles click-through
+    /// without chopping off the DWM drop shadow).
     fn clip(&mut self, dock: Option<RectI>) {
+        let dock = if self.shadow_pad_px() > 0 { None } else { dock };
         if self.clipped == dock {
             return;
         }
@@ -792,9 +824,10 @@ impl Bar {
     fn jump_to(&mut self, dock: RectI) -> Result<()> {
         self.dock = Some(dock);
         self.shrinking = false;
-        self.set_window(dock)?;
+        let win = if self.hiding.place() == Place::Out { self.padded(dock) } else { dock };
+        self.set_window(win)?;
         let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), ZERO, r, self.hang, sh, false)
+        self.visual.set_shape(size_of_rect(dock), offset_in(dock, win), r, self.hang, sh, false)
     }
 
     /// Springs the dock to `dock` (see the module notes).
@@ -805,7 +838,8 @@ impl Bar {
         }
         self.dock = Some(dock);
         let (r, hang, sh) = (self.radius_px(), self.hang, self.shoulder_px());
-        if contains(self.rect, dock) {
+        let win = self.padded(dock);
+        if contains(self.rect, win) {
             self.shrinking = true;
             // Growing back inside a window kept larger: all of it again.
             self.clip(None);
@@ -813,9 +847,9 @@ impl Bar {
         }
         // Growing: the glass starts where it was, inside the new window.
         self.shrinking = false;
-        self.visual.set_shape(size_of_rect(old), offset_in(old, dock), r, hang, sh, false)?;
-        self.set_window(dock)?;
-        self.visual.set_shape(size_of_rect(dock), ZERO, r, hang, sh, true)
+        self.visual.set_shape(size_of_rect(old), offset_in(old, win), r, hang, sh, false)?;
+        self.set_window(win)?;
+        self.visual.set_shape(size_of_rect(dock), offset_in(dock, win), r, hang, sh, true)
     }
 
     /// After a shrink's animation: the window follows the dock. Returns
@@ -912,7 +946,7 @@ impl Bar {
         if self.lens.at_rest() {
             return self.settle(dock);
         }
-        let window = self.dock_for(len, rest_swell() + BUMP);
+        let window = self.padded(self.dock_for(len, rest_swell() + BUMP));
         self.dock = Some(dock);
         self.shrinking = false;
         if self.rect != window {
@@ -954,6 +988,7 @@ impl Bar {
             hair: 1.0 / s,
             icons: self.icons,
             radius: self.radius_dip(),
+            draw_rim: self.hang.is_some(),
             press: self.press_anim.map(|p| (p.hit, p.scale, p.dim(), p.hop)),
         };
         let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| paint(p, &self.parts, body, scene, &look));
@@ -1142,6 +1177,8 @@ struct Look<'a> {
     icons: f32,
     /// Its corners (DIP): square while it lies flat.
     radius: f32,
+    /// Only draw the D2D rim on hanging notches; floating docks use `IslandVisual`'s hardware vector rim.
+    draw_rim: bool,
     /// Optional press state: `(hit, scale, dim_0_to_0_1, hop_dip)`.
     press: Option<(BarHit, f32, f32, f32)>,
 }
@@ -1185,8 +1222,10 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
     let (theme, side, hair) = (look.theme, look.side, look.hair);
     // The glass catches the light on the side facing the middle of the
     // screen; the light follows the corners round and dies away there.
-    let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, look.radius, 0.0, side));
-    p.fading_stroke(&rim_path(body, look.radius, hair / 2.0, side), hair, RIM, lit, dark);
+    if look.draw_rim {
+        let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, look.radius, 0.0, side));
+        p.fading_stroke(&rim_path(body, look.radius, hair / 2.0, side), hair, RIM, lit, dark);
+    }
     if has_room(parts.start) {
         let (ps, dim, hop) = look.press_state(BarHit::Start);
         let cell = look.shifted_inward(parts.start, look.hover_lift(parts.start) + hop);
@@ -1865,7 +1904,7 @@ mod tests {
                 desktop: true,
                 desktop_line: true,
             };
-            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS, press: None };
+            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS, draw_rim: true, press: None };
             paint(p, &parts, RectF { x: 0.0, y: h - thick, w, h: thick }, &scene, &look);
         });
     }

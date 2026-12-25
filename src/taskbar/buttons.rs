@@ -1273,6 +1273,13 @@ impl Host {
             }
         };
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST => {
+                let (sx, sy) = point(lp);
+                if self.flyout.as_ref().is_some_and(|f| f.flyout.is_shadow_margin(sx, sy)) {
+                    return Some(LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize));
+                }
+                return None;
+            }
             WM_LBUTTONDOWN if overflow => {
                 let icon = self.flyout.as_ref().and_then(icon_at);
                 self.flyout_press(icon, point(lp));
@@ -1333,8 +1340,8 @@ impl Host {
                         && let Some(MenuCmd::Launch(key)) = f.items.get(k).and_then(|it| it.cmd.clone())
                     {
                         let bar = f.bar;
-                        let r = f.flyout.rect;
-                        let anchor = RectI { left: r.left + px, top: r.top + py, right: r.left + px + 1, bottom: r.top + py + 1 };
+                        let (sx, sy) = f.flyout.to_screen(px, py);
+                        let anchor = RectI { left: sx, top: sy, right: sx + 1, bottom: sy + 1 };
                         self.task_app_submenu(bar, &key, anchor);
                     }
                 }
@@ -1398,6 +1405,13 @@ impl Host {
     /// Messages for the stacked secondary context menu.
     pub(super) fn on_submenu(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST => {
+                let (sx, sy) = point(lp);
+                if self.submenu.as_ref().is_some_and(|s| s.flyout.is_shadow_margin(sx, sy)) {
+                    return Some(LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize));
+                }
+                return None;
+            }
             WM_MOUSEMOVE => {
                 let s = self.submenu.as_mut()?;
                 let (px, py) = point(lp);
@@ -1438,8 +1452,8 @@ impl Host {
         Some(LRESULT(0))
     }
 
-    /// `HSHELL_GETMINRECT`: a window is minimising; it animates into its
-    /// app's button on the first dock (or into "more").
+    /// `HSHELL_GETMINRECT`: a window is minimising; animate it into its app's
+    /// button on the monitor's dock (or into "more").
     pub(super) fn min_rect(&self, lp: isize) -> LRESULT {
         let info = lp as *mut SHELLHOOKINFO;
         if info.is_null() {
@@ -1448,8 +1462,14 @@ impl Host {
         // SAFETY: for HSHELL_GETMINRECT, lParam is a SHELLHOOKINFO Windows
         // keeps alive for this call.
         let hwnd = unsafe { (*info).hwnd.0 as isize };
-        let Some(bar) = self.bars.first() else { return LRESULT(0) };
-        let Some(g) = self.tasks.group_of(hwnd) else { return LRESULT(0) };
+        let bar_idx = self
+            .screens
+            .get(&hwnd)
+            .and_then(|id| self.bars.iter().position(|b| b.monitor.id == *id))
+            .unwrap_or(0);
+        let Some(bar) = self.bars.get(bar_idx) else { return LRESULT(0) };
+        let groups = self.bar_groups(bar_idx);
+        let Some(g) = groups.iter().position(|grp| grp.windows.contains(&hwnd)) else { return LRESULT(0) };
         let part = if g < bar.shown_tasks() { BarHit::Task(g) } else { BarHit::More };
         let Some(r) = bar.part_on_screen(part) else { return LRESULT(0) };
         unsafe {

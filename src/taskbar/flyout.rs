@@ -306,6 +306,8 @@ pub struct Flyout {
     pub hwnd: HWND,
     pub kind: FlyoutKind,
     pub rect: RectI,
+    /// Transparent shadow padding (px) around `rect` inside the Win32 window.
+    pad: i32,
     visual: IslandVisual,
     scale: f32,
     /// Its size (DIP).
@@ -321,6 +323,7 @@ impl Flyout {
         let s = mon.scale;
         let (w, h) = ((size_dip.0 * s).round() as i32, (size_dip.1 * s).round() as i32);
         let gap = (GAP * s).round() as i32;
+        let pad = (crate::render::island::SHADOW_PAD_DIP * s).round() as i32;
         let r = if matches!(kind, FlyoutKind::Menu(MenuOf::TaskApp(_))) {
             cursor_popup_rect(anchor, w, h, mon.rect)
         } else if matches!(kind, FlyoutKind::Menu(MenuOf::Task(_))) {
@@ -335,10 +338,10 @@ impl Flyout {
                 CLASS,
                 w!("PixelPerch flyout"),
                 WS_POPUP,
-                r.left,
-                r.top,
-                w,
-                h,
+                r.left - pad,
+                r.top - pad,
+                w + 2 * pad,
+                h + 2 * pad,
                 None,
                 None,
                 Some(GetModuleHandleW(None)?.into()),
@@ -352,15 +355,27 @@ impl Flyout {
                 let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&on as *const BOOL).cast(), size_of::<BOOL>() as u32);
             }
             let mut visual = IslandVisual::new(dev, hwnd)?;
+            visual.content_from_island();
             visual.set_pace(super::pace());
             visual.set_theme(theme)?;
+            let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+            let _ = visual.enable_shadow(dev, s, is_light);
             visual.resize_content(dev, w as f32, h as f32)?;
             let size = Vector2 { x: w as f32, y: h as f32 };
-            visual.set_shape(size, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
+            visual.set_shape(size, Vector2 { x: pad as f32, y: pad as f32 }, RADIUS * s, None, 0.0, false)?;
             Ok(visual)
         })();
         match built {
-            Ok(visual) => Ok(Flyout { hwnd, kind, rect: r, visual, scale: s, size: size_dip, origin: Vector2 { x: ox, y: oy } }),
+            Ok(visual) => Ok(Flyout {
+                hwnd,
+                kind,
+                rect: r,
+                pad,
+                visual,
+                scale: s,
+                size: size_dip,
+                origin: Vector2 { x: ox + pad as f32, y: oy + pad as f32 },
+            }),
             Err(e) => {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -411,9 +426,19 @@ impl Flyout {
         self.scale
     }
 
-    /// A client point (physical px) in DIP.
+    /// A client point (physical px) in DIP relative to the logical glass rect.
     pub fn to_dip(&self, x: i32, y: i32) -> (f32, f32) {
-        (x as f32 / self.scale, y as f32 / self.scale)
+        ((x - self.pad) as f32 / self.scale, (y - self.pad) as f32 / self.scale)
+    }
+
+    /// Converts a client point (physical px) to screen coordinates.
+    pub fn to_screen(&self, x: i32, y: i32) -> (i32, i32) {
+        (self.rect.left + x - self.pad, self.rect.top + y - self.pad)
+    }
+
+    /// True if screen point `(sx, sy)` is in the transparent shadow margin outside `rect`.
+    pub fn is_shadow_margin(&self, sx: i32, sy: i32) -> bool {
+        sx < self.rect.left || sx >= self.rect.right || sy < self.rect.top || sy >= self.rect.bottom
     }
 }
 
