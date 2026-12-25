@@ -1569,7 +1569,11 @@ impl Host {
                 }
             }
             // Over the speaker the wheel always turns the volume, as on Windows' bar.
-            WM_MOUSEWHEEL if self.cfg.wheel_volume || self.hover.is_some_and(|(_, p)| p == BarHit::Sound) => turn_volume((wp.0 >> 16) as u16 as i16),
+            // Only play the volume chime when the cursor is directly over the speaker icon.
+            WM_MOUSEWHEEL if self.cfg.wheel_volume || self.hover.is_some_and(|(_, p)| p == BarHit::Sound) => {
+                let over_sound = self.hover.is_some_and(|(_, p)| p == BarHit::Sound);
+                turn_volume((wp.0 >> 16) as u16 as i16, over_sound);
+            }
             WM_RBUTTONUP => {
                 self.tip.hide();
                 let (x, y) = point(lp);
@@ -1648,13 +1652,13 @@ fn volume_after_wheel(level: f32, delta: i16) -> f32 {
 }
 
 /// The wheel turned over the dock; the island shows the new level.
-fn turn_volume(delta: i16) {
+fn turn_volume(delta: i16, chime: bool) {
     let Ok(audio) = crate::controls::audio::Audio::new() else { return };
     let Some((level, _)) = audio.volume() else { return };
     let next = volume_after_wheel(level, delta);
     match audio.set_volume(next) {
         Ok(()) => {
-            if next > 0.0 {
+            if chime && next > 0.0 {
                 crate::controls::audio::play_volume_chime();
             }
         }

@@ -5,10 +5,14 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use windows::Foundation::Numerics::Vector2;
+use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
-use windows::UI::Composition::{CompositionBrush, CompositionPath, Compositor, ContainerVisual, SpriteVisual};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED};
+use windows::UI::Composition::{
+    CompositionBorderMode, CompositionBrush, CompositionPath, CompositionSpriteShape, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+};
 use windows::Win32::Graphics::Direct2D::{ID2D1Factory, ID2D1Factory1, ID2D1Geometry};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
 use windows::core::{HSTRING, Interface, Ref, Result, implement};
@@ -19,6 +23,7 @@ use windows::core::{HSTRING, Interface, Ref, Result, implement};
 struct GeometrySource {
     geo: ID2D1Geometry,
     pts: Vec<Vector2>,
+    closed: bool,
 }
 
 impl IGeometrySource2D_Impl for GeometrySource_Impl {}
@@ -30,7 +35,7 @@ impl IGeometrySource2DInterop_Impl for GeometrySource_Impl {
 
     fn TryGetGeometryUsingFactory(&self, factory: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
         let f = factory.ok()?;
-        polygon(f, &self.pts)
+        if self.closed { polygon(f, &self.pts) } else { open_polyline(f, &self.pts) }
     }
 }
 
@@ -41,6 +46,18 @@ fn polygon(factory: &ID2D1Factory, pts: &[Vector2]) -> Result<ID2D1Geometry> {
         sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
         sink.AddLines(&pts[1..]);
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        geo.cast()
+    }
+}
+
+fn open_polyline(factory: &ID2D1Factory, pts: &[Vector2]) -> Result<ID2D1Geometry> {
+    unsafe {
+        let geo = factory.CreatePathGeometry()?;
+        let sink = geo.Open()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
         geo.cast()
     }
@@ -111,9 +128,42 @@ pub fn body_clip(hang: Option<Edge>, size: Vector2, radius: f32, shoulder: f32) 
     }
 }
 
+/// Margin (px) around each shoulder rim `ShapeVisual` so the +0.5px stroke
+/// never clips at the tangent junction.
+const RIM_PAD: f32 = 2.0;
+
+/// Open concave quarter-circle arc inset 0.5px into the shoulder so its 1px
+/// stroke meets the body's `rim_geo` with exact C1 tangency and zero seam.
+fn shoulder_rim_arc(edge: Edge, s: f32, first: bool) -> Vec<Vector2> {
+    const ARC_STEPS: usize = 24;
+    let mirror = |x: f32| if first { x } else { s - x };
+    let r = s + 0.5;
+    let map = |p: Vector2| {
+        let q = match edge {
+            Edge::Top => p,
+            Edge::Bottom => Vector2 { x: p.x, y: s - p.y },
+            Edge::Left => Vector2 { x: p.y, y: p.x },
+            Edge::Right => Vector2 { x: s - p.y, y: p.x },
+        };
+        Vector2 { x: q.x + RIM_PAD, y: q.y + RIM_PAD }
+    };
+    (0..=ARC_STEPS)
+        .map(|i| {
+            let t = -FRAC_PI_2 * i as f32 / ARC_STEPS as f32;
+            map(Vector2 { x: mirror(r * t.cos()), y: s + r * t.sin() })
+        })
+        .collect()
+}
+
 fn path(factory: &ID2D1Factory1, pts: &[Vector2]) -> Result<CompositionPath> {
     let geo = polygon(&factory.cast()?, pts)?;
-    let source: IGeometrySource2D = GeometrySource { geo, pts: pts.to_vec() }.into();
+    let source: IGeometrySource2D = GeometrySource { geo, pts: pts.to_vec(), closed: true }.into();
+    CompositionPath::Create(&source)
+}
+
+fn open_path(factory: &ID2D1Factory1, pts: &[Vector2]) -> Result<CompositionPath> {
+    let geo = open_polyline(&factory.cast()?, pts)?;
+    let source: IGeometrySource2D = GeometrySource { geo, pts: pts.to_vec(), closed: false }.into();
     CompositionPath::Create(&source)
 }
 
@@ -121,6 +171,8 @@ struct Piece {
     root: ContainerVisual,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    rim: ShapeVisual,
+    rim_shape: CompositionSpriteShape,
 }
 
 pub struct Shoulders {
@@ -143,8 +195,17 @@ impl Shoulders {
                 v.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
                 root.Children()?.InsertAtTop(v)?;
             }
-            parent.Children()?.InsertAtBottom(&root)?;
-            Ok(Piece { root, backdrop, tint })
+            // Place above `shadow` and strictly below `island`.
+            parent.Children()?.InsertBelow(&root, island)?;
+
+            let rim = c.CreateShapeVisual()?;
+            rim.SetIsVisible(false)?;
+            rim.SetBorderMode(CompositionBorderMode::Soft)?;
+            let rim_shape = c.CreateSpriteShape()?;
+            rim_shape.SetStrokeThickness(1.0)?;
+            rim.Shapes()?.Append(&rim_shape)?;
+            parent.Children()?.InsertAtTop(&rim)?;
+            Ok(Piece { root, backdrop, tint, rim, rim_shape })
         };
         Ok(Self { c: c.clone(), factory: factory.clone(), island: island.clone(), pieces: [piece()?, piece()?], size_px: 0.0, edge: Edge::Top })
     }
@@ -157,6 +218,13 @@ impl Shoulders {
         Ok(())
     }
 
+    pub fn set_rim_brush(&self, brush: &CompositionBrush) -> Result<()> {
+        for p in &self.pieces {
+            p.rim_shape.SetStrokeBrush(brush)?;
+        }
+        Ok(())
+    }
+
     /// Shows shoulders `s` px wide for a notch on `edge` (0 hides them).
     /// They track the island's animated offset and size through expression
     /// animations.
@@ -164,12 +232,14 @@ impl Shoulders {
         if s <= 0.0 {
             for p in &self.pieces {
                 p.root.SetIsVisible(false)?;
+                p.rim.SetIsVisible(false)?;
             }
             self.size_px = 0.0;
             return Ok(());
         }
         if (s - self.size_px).abs() > 0.01 || edge != self.edge {
             const EXPR: &str = "Vector3(island.Offset.X + ax * (island.Size.X - s), island.Offset.Y + ay * (island.Size.Y - s), 0)";
+            const RIM_EXPR: &str = "Vector3(island.Offset.X + ax * (island.Size.X - s) - pad, island.Offset.Y + ay * (island.Size.Y - s) - pad, 0)";
             for (i, p) in self.pieces.iter().enumerate() {
                 let first = i == 0;
                 p.root.SetSize(Vector2 { x: s, y: s })?;
@@ -182,12 +252,25 @@ impl Shoulders {
                 a.SetScalarParameter(&HSTRING::from("ax"), ax)?;
                 a.SetScalarParameter(&HSTRING::from("ay"), ay)?;
                 p.root.StartAnimation(&HSTRING::from("Offset"), &a)?;
+
+                p.rim.SetSize(Vector2 { x: s + RIM_PAD * 2.0, y: s + RIM_PAD * 2.0 })?;
+                let rgeo = self.c.CreatePathGeometryWithPath(&open_path(&self.factory, &shoulder_rim_arc(edge, s, first))?)?;
+                p.rim_shape.SetGeometry(&rgeo)?;
+                let ra = self.c.CreateExpressionAnimationWithExpression(&HSTRING::from(RIM_EXPR))?;
+                ra.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+                ra.SetScalarParameter(&HSTRING::from("s"), s)?;
+                ra.SetScalarParameter(&HSTRING::from("ax"), ax)?;
+                ra.SetScalarParameter(&HSTRING::from("ay"), ay)?;
+                ra.SetScalarParameter(&HSTRING::from("pad"), RIM_PAD)?;
+                p.rim.SetOffset(Vector3::default())?;
+                p.rim.StartAnimation(&HSTRING::from("Offset"), &ra)?;
             }
             self.size_px = s;
             self.edge = edge;
         }
         for p in &self.pieces {
             p.root.SetIsVisible(true)?;
+            p.rim.SetIsVisible(true)?;
         }
         Ok(())
     }

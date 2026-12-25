@@ -19,9 +19,9 @@ use windows::Foundation::{IReference, TimeSpan, TypedEventHandler};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    AnimationIterationBehavior, CompositionBatchTypes, CompositionBorderMode, CompositionBrush, CompositionDrawingSurface, CompositionPropertySet,
-    CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
-    Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
+    AnimationIterationBehavior, CompositionBatchTypes, CompositionBorderMode, CompositionBrush, CompositionClip, CompositionDrawingSurface,
+    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch, Compositor, ContainerVisual,
+    ShapeVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
@@ -49,6 +49,7 @@ pub struct IslandVisual {
     root: ContainerVisual,
     /// Dual-layer SDF nine-grid drop shadow behind `island` (enabled on floating surfaces).
     shadow: SpriteVisual,
+    shadow_reach: Option<f32>,
     island: ContainerVisual,
     geometry: CompositionRoundedRectangleGeometry,
     /// Hardware-vector 1px gradient glass rim outside `island`'s clip.
@@ -322,6 +323,7 @@ impl IslandVisual {
             _target: target,
             root,
             shadow,
+            shadow_reach: None,
             island,
             geometry,
             rim,
@@ -396,6 +398,8 @@ impl IslandVisual {
         rim_grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, color(rim_top))?)?;
         rim_grad.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, color(rim_bot))?)?;
         self.rim_shape.SetStrokeBrush(&rim_grad)?;
+        let shoulder_rim_brush: CompositionBrush = c.CreateColorBrushWithColor(color(rim_top))?.cast()?;
+        self.shoulders.set_rim_brush(&shoulder_rim_brush)?;
 
         match t.backdrop {
             // No blur behind (transparency effects off, or Windows 10): show
@@ -480,22 +484,37 @@ impl IslandVisual {
         nine.SetInsets(inset)?;
         nine.SetSource(&sb)?;
         self.shadow.SetBrush(&nine)?;
+        self.shadow_reach = Some(reach);
+        let (hang, sh) = self.clip_mode.unwrap_or((None, 0.0));
+        self.bind_shadow(hang, sh)?;
+        self.shadow.SetIsVisible(true)
+    }
 
+    fn bind_shadow(&self, hang: Option<Edge>, sh: f32) -> Result<()> {
+        let Some(reach) = self.shadow_reach else {
+            return Ok(());
+        };
+        let c = &self.dev_compositor;
         let drop_y = (reach * 0.18).round();
-        let off = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!(
-            "Vector3(island.Offset.X - {reach}, island.Offset.Y - {reach} + {drop_y}, 0)"
-        )))?;
+        let (off_expr, sz_expr) = match hang {
+            Some(Edge::Left | Edge::Right) => (
+                format!("Vector3(island.Offset.X - {reach}, island.Offset.Y + s - {reach} + {drop_y}, 0)"),
+                format!("Vector2(island.Size.X + {}, Max(1.0, island.Size.Y - 2.0 * s) + {})", reach * 2.0, reach * 2.0),
+            ),
+            _ => (
+                format!("Vector3(island.Offset.X + s - {reach}, island.Offset.Y - {reach} + {drop_y}, 0)"),
+                format!("Vector2(Max(1.0, island.Size.X - 2.0 * s) + {}, island.Size.Y + {})", reach * 2.0, reach * 2.0),
+            ),
+        };
+        let off = c.CreateExpressionAnimationWithExpression(&HSTRING::from(off_expr))?;
         off.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+        off.SetScalarParameter(&HSTRING::from("s"), sh)?;
         self.shadow.StartAnimation(&HSTRING::from("Offset"), &off)?;
 
-        let sz = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!(
-            "Vector2(island.Size.X + {}, island.Size.Y + {})",
-            reach * 2.0,
-            reach * 2.0
-        )))?;
+        let sz = c.CreateExpressionAnimationWithExpression(&HSTRING::from(sz_expr))?;
         sz.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
-        self.shadow.StartAnimation(&HSTRING::from("Size"), &sz)?;
-        self.shadow.SetIsVisible(true)
+        sz.SetScalarParameter(&HSTRING::from("s"), sh)?;
+        self.shadow.StartAnimation(&HSTRING::from("Size"), &sz)
     }
 
     /// Shows or hides the whole island (fullscreen apps, tray "Pause").
@@ -586,6 +605,42 @@ impl IslandVisual {
         rsz.SetScalarParameter(&HSTRING::from("s"), sh)?;
         self.rim_geo.StartAnimation(&HSTRING::from("Size"), &rsz)?;
 
+        // Clip the body rim right at the shoulder tangent line so it never
+        // intrudes across the seam between the pill body and concave shoulders.
+        if sh > 0.0 && let Some(edge) = hang {
+            let (clip_off, clip_sz) = match edge {
+                Edge::Top => (
+                    "Vector2(0, island.Offset.Y + s)",
+                    "Vector2(island.Offset.X + island.Size.X + 100.0, island.Size.Y + 100.0)",
+                ),
+                Edge::Bottom => (
+                    "Vector2(0, 0)",
+                    "Vector2(island.Offset.X + island.Size.X + 100.0, Max(0.0, island.Offset.Y + island.Size.Y - s))",
+                ),
+                Edge::Left => (
+                    "Vector2(island.Offset.X + s, 0)",
+                    "Vector2(island.Size.X + 100.0, island.Offset.Y + island.Size.Y + 100.0)",
+                ),
+                Edge::Right => (
+                    "Vector2(0, 0)",
+                    "Vector2(Max(0.0, island.Offset.X + island.Size.X - s), island.Offset.Y + island.Size.Y + 100.0)",
+                ),
+            };
+            let rect = c.CreateRectangleGeometry()?;
+            let co = c.CreateExpressionAnimationWithExpression(&HSTRING::from(clip_off))?;
+            co.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+            co.SetScalarParameter(&HSTRING::from("s"), sh)?;
+            rect.StartAnimation(&HSTRING::from("Offset"), &co)?;
+            let cs = c.CreateExpressionAnimationWithExpression(&HSTRING::from(clip_sz))?;
+            cs.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+            cs.SetScalarParameter(&HSTRING::from("s"), sh)?;
+            rect.StartAnimation(&HSTRING::from("Size"), &cs)?;
+            self.rim.SetClip(&c.CreateGeometricClipWithGeometry(&rect)?)?;
+        } else {
+            self.rim.SetClip(None::<&CompositionClip>)?;
+        }
+
+        self.bind_shadow(hang, sh)?;
         self.clip_mode = Some((hang, sh));
         Ok(())
     }

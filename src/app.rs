@@ -485,6 +485,14 @@ fn read_config_text() -> String {
     std::fs::read_to_string(config::config_path()).unwrap_or_default()
 }
 
+/// Reserves `SHADOW_PAD_DIP` on left, right, and bottom of `frame_rect` so the
+/// Dynamic Island's dual-falloff SDF drop shadow is never clipped by the window.
+fn padded_frame(area: RectI, scale: f32, cfg: &crate::config::IslandCfg) -> RectI {
+    let f = frame_rect(area, scale, cfg);
+    let pad = (crate::render::island::SHADOW_PAD_DIP * scale).round() as i32;
+    RectI { left: f.left - pad, top: f.top, right: f.right + pad, bottom: f.bottom + pad }
+}
+
 impl App {
     pub fn new(cfg: Config, tx: EventSender, rx: Receiver<AppEvent>, mutex: HANDLE) -> Result<Self> {
         let hwnd = tx.hwnd();
@@ -498,6 +506,9 @@ impl App {
             scale: 1.0,
             primary: true,
         });
+        let tint = cfg.active_theme().tint;
+        let is_light = (u16::from(tint.0) + u16::from(tint.1) + u16::from(tint.2)) > 384;
+        let _ = visual.enable_shadow(&dev, monitor.scale, is_light);
         let tray = Tray::add(hwnd, tray_visible(&cfg));
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         crate::calendar::feeds::set_notes(cfg.calendar.notes);
@@ -974,7 +985,7 @@ impl App {
         let (radius, hang, shoulder) = shape_of(island, size, scale);
         let seen = !unseen(size, self.is_live(), island.idle);
         let tsize = Vector2 { x: target.width() as f32, y: target.height() as f32 };
-        let frame = frame_rect(area, scale, island);
+        let frame = padded_frame(area, scale, island);
         let moved = self.window_rect != frame;
         if moved {
             self.move_window(frame)?;
@@ -1019,7 +1030,7 @@ impl App {
 
     /// A bar came, went or moved: the island goes below it, or back up.
     fn follow_work_area(&mut self) {
-        let frame = frame_rect(self.island_area(), self.monitor.scale, &self.cfg.current.island);
+        let frame = padded_frame(self.island_area(), self.monitor.scale, &self.cfg.current.island);
         if frame != self.window_rect
             && let Err(e) = self.place(self.size, false)
         {
@@ -1789,9 +1800,12 @@ impl App {
     }
 
     fn set_island_theme(&mut self) {
-        if let Err(e) = self.visual.set_theme(&self.island_theme()) {
+        let theme = self.island_theme();
+        if let Err(e) = self.visual.set_theme(&theme) {
             log::debug(&format!("theme failed: {e}"));
         }
+        let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+        let _ = self.visual.enable_shadow(&self.dev, self.monitor.scale, is_light);
     }
 
     /// Tints the island with the playing music's colour, or stops.
@@ -2183,6 +2197,15 @@ impl App {
 
     pub fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST => {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let r = self.target_rect;
+                if sx < r.left || sx >= r.right || sy < r.top || sy >= r.bottom {
+                    return Some(LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize));
+                }
+                return None;
+            }
             WM_APP_EVENT => {
                 while let Ok(e) = self.rx.try_recv() {
                     self.on_event(e);
@@ -2946,7 +2969,7 @@ mod tests {
         cfg.general.updates = false;
         cfg.general.show_tray_icon = false;
         cfg.popups = crate::config::PopupsCfg {
-            volume: false, mic: false, caps_lock: false, num_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+            volume: false, mic: false, caps_lock: false, num_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500, ..Default::default()
         };
         println!("at first: {}", memory());
         let _queue = crate::ui_thread().unwrap();
