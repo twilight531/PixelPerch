@@ -54,20 +54,16 @@ pub fn rest_size(presence: Presence, live: bool, idle: Idle, music_line: bool, m
     }
 }
 
-/// The size the island takes while closed; `autohide` collapses it to the
-/// invisible top-edge trigger strip regardless of music or window state.
-pub fn rest_size_for(presence: Presence, live: bool, idle: Idle, music_line: bool, music_title: bool, autohide: bool) -> SizeClass {
-    if presence == Presence::FullscreenClock {
-        return SizeClass::Idle;
-    }
-    if autohide {
-        return SizeClass::Slim;
-    }
+/// The size the island takes while closed; `autohide` turns the dodged slim
+/// strip (over maximised windows) completely invisible while preserving the
+/// normal notch/pill on desktop and non-maximised windows (matching the Dock).
+pub fn rest_size_for(presence: Presence, live: bool, idle: Idle, music_line: bool, music_title: bool, _autohide: bool) -> SizeClass {
     rest_size(presence, live, idle, music_line, music_title)
 }
 
 /// Whether the island in `size` is not drawn at all: either `autohide` is on
-/// (completely hidden until hovered, except popups/expanded) or idle-hidden.
+/// while dodged to the top-edge slim strip (e.g. over maximised windows), or
+/// idle-hidden when nothing is playing.
 pub fn unseen_for(size: SizeClass, live: bool, idle: Idle, autohide: bool) -> bool {
     size == SizeClass::Slim && (autohide || (!live && idle == Idle::Hidden))
 }
@@ -306,6 +302,30 @@ mod tests {
         let z = hover_zone(w, 0);
         assert_eq!(z, RectI { left: 600, top: 0, right: 1300, bottom: 335 });
         assert!(z.contains(900, 3), "pointer on the slim line counts as inside the open island");
+    }
+
+    #[test]
+    fn autohide_hides_only_over_maximized_windows_while_keeping_desktop_pill() {
+        // Desktop / non-maximised window: keeps the normal pill/clock/music.
+        let desk = rest_size_for(Presence::Normal, false, Idle::Clock, false, false, true);
+        assert_eq!(desk, SizeClass::Idle);
+        assert!(!unseen_for(desk, false, Idle::Clock, true));
+
+        let music = rest_size_for(Presence::Normal, true, Idle::Clock, false, true, true);
+        assert_eq!(music, SizeClass::Music);
+        assert!(!unseen_for(music, true, Idle::Clock, true));
+
+        // Maximised window (Presence::Slim): collapses to Slim and hides completely (0 px).
+        let max_idle = rest_size_for(Presence::Slim, false, Idle::Clock, false, false, true);
+        assert_eq!(max_idle, SizeClass::Slim);
+        assert!(unseen_for(max_idle, false, Idle::Clock, true));
+
+        let max_music = rest_size_for(Presence::Slim, true, Idle::Clock, false, true, true);
+        assert_eq!(max_music, SizeClass::Slim);
+        assert!(unseen_for(max_music, true, Idle::Clock, true));
+
+        // With autohide off, maximised window still shows the thin line.
+        assert!(!unseen_for(max_idle, false, Idle::Clock, false));
     }
 
     #[test]

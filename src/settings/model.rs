@@ -171,9 +171,9 @@ pub fn pages() -> Vec<Page> {
                 row(
                     if crate::i18n::current().locale().starts_with("zh") { "彻底隐藏灵动岛" } else { "Auto-hide completely" },
                     if crate::i18n::current().locale().starts_with("zh") {
-                        "平时完全隐藏（和 Dock 一样），光标移到屏幕顶部中央时显现"
+                        "最大化窗口下彻底隐藏（不留贴边细条，和 Dock 一样），桌面与普通窗口下仍显示刘海/胶囊"
                     } else {
-                        "Stay completely invisible until the pointer reaches the top-center edge"
+                        "Hide completely over maximised windows (no thin line), keeping the pill on desktop and normal windows"
                     },
                     toggle("island", "autohide", |c| c.island.autohide),
                 ).apart(),
