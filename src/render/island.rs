@@ -56,6 +56,9 @@ pub struct IslandVisual {
     rim: ShapeVisual,
     rim_geo: CompositionRoundedRectangleGeometry,
     rim_shape: CompositionSpriteShape,
+    /// Unclipped container on `root` above `island` and `rim` (for GPU dock sprites
+    /// that magnify and leap cleanly past the glass border without clipping).
+    above: ContainerVisual,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     content: SpriteVisual,
@@ -171,18 +174,38 @@ fn period(pace: f32) -> TimeSpan {
 }
 
 fn spring2(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector2) -> Result<windows::UI::Composition::SpringVector2NaturalMotionAnimation> {
+    spring2_tuned(c, pace, SPRING_DAMPING, SPRING_PERIOD_100NS, v)
+}
+
+fn spring2_tuned(
+    c: &windows::UI::Composition::Compositor,
+    pace: f32,
+    damping: f32,
+    period_100ns: i64,
+    v: Vector2,
+) -> Result<windows::UI::Composition::SpringVector2NaturalMotionAnimation> {
     let a = c.CreateSpringVector2Animation()?;
     a.SetFinalValue(&IReference::from(v))?;
-    a.SetDampingRatio(SPRING_DAMPING)?;
-    a.SetPeriod(period(pace))?;
+    a.SetDampingRatio(damping)?;
+    a.SetPeriod(TimeSpan { duration: (period_100ns as f32 * pace) as i64 })?;
     Ok(a)
 }
 
 fn spring3(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector3) -> Result<windows::UI::Composition::SpringVector3NaturalMotionAnimation> {
+    spring3_tuned(c, pace, SPRING_DAMPING, SPRING_PERIOD_100NS, v)
+}
+
+fn spring3_tuned(
+    c: &windows::UI::Composition::Compositor,
+    pace: f32,
+    damping: f32,
+    period_100ns: i64,
+    v: Vector3,
+) -> Result<windows::UI::Composition::SpringVector3NaturalMotionAnimation> {
     let a = c.CreateSpringVector3Animation()?;
     a.SetFinalValue(&IReference::from(v))?;
-    a.SetDampingRatio(SPRING_DAMPING)?;
-    a.SetPeriod(period(pace))?;
+    a.SetDampingRatio(damping)?;
+    a.SetPeriod(TimeSpan { duration: (period_100ns as f32 * pace) as i64 })?;
     Ok(a)
 }
 
@@ -195,19 +218,25 @@ fn fade(c: &windows::UI::Composition::Compositor, pace: f32, to: f32, ms: i64) -
 
 impl IslandVisual {
     pub fn new(dev: &RenderDevice, hwnd: HWND) -> Result<Self> {
-        Self::build(dev, hwnd, true)
+        Self::build(dev, hwnd, hwnd, true)
+    }
+
+    /// Attaches the visual tree to `visual_hwnd` while posting animation-done
+    /// notifications (`WM_APP_ANIM_DONE`) to `notify_hwnd`.
+    pub fn new_on(dev: &RenderDevice, visual_hwnd: HWND, notify_hwnd: HWND) -> Result<Self> {
+        Self::build(dev, visual_hwnd, notify_hwnd, true)
     }
 
     /// Drawn beneath what Windows itself puts on the window (live previews
     /// of other windows).
     pub fn beneath(dev: &RenderDevice, hwnd: HWND) -> Result<Self> {
-        Self::build(dev, hwnd, false)
+        Self::build(dev, hwnd, hwnd, false)
     }
 
-    fn build(dev: &RenderDevice, hwnd: HWND, topmost: bool) -> Result<Self> {
+    fn build(dev: &RenderDevice, visual_hwnd: HWND, notify_hwnd: HWND, topmost: bool) -> Result<Self> {
         let c = &dev.compositor;
         let interop: ICompositorDesktopInterop = c.cast()?;
-        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, topmost)? };
+        let target = unsafe { interop.CreateDesktopWindowTarget(visual_hwnd, topmost)? };
 
         let root = c.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
@@ -310,6 +339,10 @@ impl IslandVisual {
         rim_geo.StartAnimation(&HSTRING::from("CornerRadius"), &rim_rad)?;
 
         let shoulders = Shoulders::new(c, &dev.d2d_factory, &root, &island)?;
+        let above = c.CreateContainerVisual()?;
+        above.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+        root.Children()?.InsertAtTop(&above)?;
+
         let anchor = c.CreatePropertySet()?;
         anchor.InsertVector3(&HSTRING::from("at"), Vector3::default())?;
         let pin = c.CreateExpressionAnimationWithExpression(&HSTRING::from("anchor.at - island.Offset"))?;
@@ -329,6 +362,7 @@ impl IslandVisual {
             rim,
             rim_geo,
             rim_shape,
+            above,
             backdrop,
             tint,
             content,
@@ -345,7 +379,7 @@ impl IslandVisual {
             bars,
             bar_sprites: Vec::new(),
             bars_on: false,
-            hwnd: hwnd.0 as isize,
+            hwnd: notify_hwnd.0 as isize,
             dev_compositor: c.clone(),
             shoulders,
             anchor,
@@ -357,6 +391,15 @@ impl IslandVisual {
             shape_size: Vector2 { x: 0.0, y: 0.0 },
             pace: 1.0,
         })
+    }
+
+    /// Unclipped container visual on `root` above the glass and specular rim.
+    pub fn above(&self) -> &ContainerVisual {
+        &self.above
+    }
+
+    pub fn compositor(&self) -> &Compositor {
+        &self.dev_compositor
     }
 
     /// Makes its animations take `pace` times as long (1 is the usual).
@@ -663,6 +706,7 @@ impl IslandVisual {
                 self.anchor.InsertVector3(&HSTRING::from("at"), off3)?;
             }
         }
+        let shrinking = size.x * size.y < self.shape_size.x * self.shape_size.y;
         self.shape_size = size;
         let c = &self.dev_compositor;
         if !animate {
@@ -674,10 +718,13 @@ impl IslandVisual {
             return self.motion.StartAnimation(&HSTRING::from("radius"), &at_once2(c, r)?);
         }
 
+        // Asymmetric smooth-style springs: slight lively bounce on expand (`zeta=0.78`),
+        // critically damped (`zeta=1.0`) on shrink so retreating never overshoots.
+        let (damping, period_100ns) = if shrinking { (1.0_f32, 526_000_i64) } else { (0.78_f32, 620_000_i64) };
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.motion.StartAnimation(&HSTRING::from("size"), &spring2(c, self.pace, size)?)?;
-        self.motion.StartAnimation(&HSTRING::from("offset"), &spring3(c, self.pace, off3)?)?;
-        self.motion.StartAnimation(&HSTRING::from("radius"), &spring2(c, self.pace, r)?)?;
+        self.motion.StartAnimation(&HSTRING::from("size"), &spring2_tuned(c, self.pace, damping, period_100ns, size)?)?;
+        self.motion.StartAnimation(&HSTRING::from("offset"), &spring3_tuned(c, self.pace, damping, period_100ns, off3)?)?;
+        self.motion.StartAnimation(&HSTRING::from("radius"), &spring2_tuned(c, self.pace, damping, period_100ns, r)?)?;
         batch.End()?;
 
         let hwnd = self.hwnd;
@@ -809,8 +856,11 @@ impl IslandVisual {
     pub fn slide(&self, by: Vector2, opacity: f32, notify: bool) -> Result<()> {
         let c = &self.dev_compositor;
         let to = Vector3 { x: by.x, y: by.y, z: 0.0 };
+        // Retreating (opacity == 0): critically damped sink (`zeta=1.0`, no bounce).
+        // Emerging (opacity > 0): lively spring (`zeta=0.72`).
+        let (damping, period_100ns) = if opacity <= 0.01 { (1.0_f32, 416_000_i64) } else { (0.72_f32, 420_000_i64) };
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, to)?)?;
+        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3_tuned(c, self.pace, damping, period_100ns, to)?)?;
         self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, opacity, SLIDE_FADE_MS)?)?;
         batch.End()?;
         if notify {

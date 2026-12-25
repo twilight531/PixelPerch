@@ -10,27 +10,30 @@
 //! inside the window, which follows once the animation ends
 //! (`finish_shrink`).
 
+use std::collections::hash_map::DefaultHasher;
+use std::f32::consts::FRAC_PI_2;
+use std::hash::{Hash, Hasher};
 use std::sync::Once;
 
-use std::f32::consts::FRAC_PI_2;
-
 use windows::Foundation::Numerics::Vector2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_NOZORDER, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetCursorPos, GetWindowLongW, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
+    WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, Interface, PCWSTR, Result, w};
 
+use super::drop;
 use super::geometry::{self, Side};
 use super::hide::{self, Hiding, Place};
-use super::drop;
 use super::layout::{BUTTON_W, Contents, DOCK_PAD, DockParts, TRAY_W, layout_dock, stretch};
 use super::lens::{GROWTH, Lens};
+use super::motion::Motion;
+use super::sprites::{DockSprites, DotSpec, Poke, SpriteSpec};
 use crate::config::{BarShape, Rgba, StartLogo, StatusItem, TaskbarCfg, Theme, VerticalAlign, resolved_status_order};
 use crate::controls::panel::{battery_color, battery_glyph};
 use crate::layout::{RectF, RectI};
@@ -43,6 +46,11 @@ use crate::render::shoulder::Edge;
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 
 pub const CLASS: PCWSTR = w!("PixelPerchBar");
+const CLASS_VISUAL: PCWSTR = w!("PixelPerchBarVisual");
+
+/// Transparent inward headroom (DIP) on the click-through `visual_hwnd` so
+/// magnifying (`1.25x`) and leaping (`15 DIP`) icons never clip at the glass border.
+const HEADROOM_DIP: f32 = 22.0;
 
 /// The dock's corner radius (DIP).
 const DOCK_RADIUS: f32 = 14.0;
@@ -91,10 +99,12 @@ const ICON_ROOM: f32 = 6.0;
 /// A tray icon (Windows' small icon size) and the "^" arrow.
 pub const TRAY_ICON: f32 = 16.0;
 const CHEVRON: f32 = 12.0;
-/// The running pill (DIP): thickness, and its length for a running app and
-/// for the one in front.
+/// The running pill (DIP): thickness, and its length for a single running app,
+/// multi-window app, and the active app in front.
 const PILL_THICK: f32 = 3.0;
 const PILL_RUNNING: f32 = 6.0;
+const PILL_SINGLE: f32 = 4.5;
+const PILL_MULTI: f32 = 9.0;
 const PILL_ACTIVE: f32 = 16.0;
 /// Behind an app asking for attention.
 const FLASH_ALPHA: u8 = 0x60;
@@ -253,11 +263,15 @@ impl BarScene {
 
 /// One app's button.
 pub struct TaskCell {
+    /// Stable app group key (for smooth glide, pop-in, hop/dip, and morphing dot).
+    pub key: String,
     pub icon: Option<ID2D1Bitmap1>,
     /// A larger one, for when it grows under the pointer.
     pub large: Option<ID2D1Bitmap1>,
     /// Unread notifications, as its badge says it.
     pub badge: Option<String>,
+    /// Number of open windows in this group.
+    pub windows: usize,
     pub running: bool,
     /// One of its windows is in front.
     pub active: bool,
@@ -366,26 +380,31 @@ impl PressAnim {
 }
 
 pub struct Bar {
+    /// Invisible input window matching the exact `dock` rectangle (zero click theft).
     pub hwnd: HWND,
+    /// Click-through visual window with `HEADROOM_DIP` on the inward edge.
+    pub visual_hwnd: HWND,
     pub monitor: MonitorInfo,
     pub visual: IslandVisual,
+    /// GPU-composited icons, status buttons, morphing dots, and click blooms.
+    pub sprites: DockSprites,
     /// Every part, in window DIPs.
     pub parts: DockParts,
     pub hits: Vec<(RectF, BarHit)>,
-    /// The icons' growth under the pointer.
+    /// The icons' growth under the pointer (kept for API compatibility).
     pub lens: Lens,
-    /// Press-and-release scale animation on the clicked icon.
+    /// Press-and-release scale animation (legacy fallback; GPU sprites handle clicks).
     pub press_anim: Option<PressAnim>,
-    /// Display-synced frame pacer while the lens animates or tracks pointer moves.
+    /// Display-synced frame pacer (unused for GPU sprites).
     pub lens_frames: Option<crate::ui::glide::Frames>,
-    /// Timestamp of the last lens frame step.
     pub lens_last: Option<std::time::Instant>,
-    /// Coalesced pointer move waiting for the next VSync frame.
     pub lens_dirty: bool,
-    /// What was last drawn, to draw again as the icons grow.
+    /// What was last drawn, to keep sprite identities & net-rate refreshes fast.
     scene: Option<BarScene>,
-    /// The part the highlight is on, to keep it there as the parts move.
+    /// The part currently hovered.
     hovered: Option<BarHit>,
+    /// Animation pace (from `BarSpeed`).
+    pace: f32,
     /// Its window has moved since it last came in front (see `raise`).
     moved: bool,
     /// The strip the dock has along its edge (physical px).
@@ -441,6 +460,14 @@ fn register_class() {
             ..Default::default()
         };
         RegisterClassExW(&wc);
+        let vwc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(visual_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: CLASS_VISUAL,
+            ..Default::default()
+        };
+        RegisterClassExW(&vwc);
     });
 }
 
@@ -448,7 +475,7 @@ fn create_window(r: RectI) -> Result<HWND> {
     register_class();
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let hwnd = CreateWindowExW(
+        CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
             w!("PixelPerch taskbar"),
@@ -461,8 +488,29 @@ fn create_window(r: RectI) -> Result<HWND> {
             None,
             Some(instance.into()),
             None,
+        )
+    }
+}
+
+fn create_visual_window(r: RectI) -> Result<HWND> {
+    register_class();
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            CLASS_VISUAL,
+            w!("PixelPerch taskbar glass"),
+            WS_POPUP,
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
+            None,
+            None,
+            Some(instance.into()),
+            None,
         )?;
-        // Opt in to the compositor's blurred host backdrop (the glass).
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         let on = BOOL(1);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -472,6 +520,13 @@ fn create_window(r: RectI) -> Result<HWND> {
         );
         Ok(hwnd)
     }
+}
+
+unsafe extern "system" fn visual_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -546,7 +601,7 @@ impl Bar {
         let area = geometry::reserve_rect(mon.rect, mon.scale, thick + rest_swell(), edge, side);
         let first = geometry::dock_rect(area, mon.scale, thick, edge, thick, side, top);
         let hwnd = create_window(first)?;
-        let visual = match IslandVisual::new(dev, hwnd) {
+        let visual_hwnd = match create_visual_window(first) {
             Ok(v) => v,
             Err(e) => {
                 unsafe {
@@ -555,16 +610,41 @@ impl Bar {
                 return Err(e);
             }
         };
+        let visual = match IslandVisual::new_on(dev, visual_hwnd, hwnd) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(visual_hwnd);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(e);
+            }
+        };
         let mut visual = visual;
-        visual.set_pace(cfg.speed.pace());
-        // From here, Drop destroys the window.
+        let pace = cfg.speed.pace();
+        visual.set_pace(pace);
+        let sprites = match DockSprites::new(visual.compositor(), visual.above(), side, cfg.zoom) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(visual_hwnd);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(e);
+            }
+        };
+        // From here, Drop destroys both windows.
         let mut bar = Bar {
             hwnd,
+            visual_hwnd,
             monitor: mon.clone(),
             visual,
+            sprites,
             parts: DockParts::default(),
             hits: Vec::new(),
-            hovered: None, moved: false,
+            hovered: None,
+            pace,
+            moved: false,
             lens: Lens::default(),
             press_anim: None,
             lens_frames: None,
@@ -597,15 +677,53 @@ impl Bar {
         Ok(bar)
     }
 
+    fn headroom_px(&self) -> i32 {
+        (HEADROOM_DIP * self.monitor.scale).round() as i32
+    }
+
+    /// Expands `r` by `HEADROOM_DIP` on the inward side for `visual_hwnd`.
+    fn visual_rect(&self, r: RectI) -> RectI {
+        let h = self.headroom_px();
+        match self.side {
+            Side::Bottom => RectI { top: r.top - h, ..r },
+            Side::Top => RectI { bottom: r.bottom + h, ..r },
+            Side::Left => RectI { right: r.right + h, ..r },
+            Side::Right => RectI { left: r.left - h, ..r },
+        }
+    }
+
+    /// Offset of `self.rect` inside `visual_hwnd` (physical px).
+    fn vis_offset(&self) -> Vector2 {
+        let h = self.headroom_px() as f32;
+        match self.side {
+            Side::Bottom => Vector2 { x: 0.0, y: h },
+            Side::Right => Vector2 { x: h, y: 0.0 },
+            Side::Top | Side::Left => Vector2::default(),
+        }
+    }
+
+    pub fn motion(&self) -> Motion {
+        Motion::current(self.pace)
+    }
+
+    pub fn set_pace(&mut self, pace: f32) {
+        self.pace = pace;
+        self.visual.set_pace(pace);
+    }
+
+    pub fn set_zoom(&mut self, enabled: bool) {
+        let _ = self.sprites.set_zoom(enabled, self.monitor.scale);
+    }
+
     /// Takes the dock's strip on its monitor's edge (again after a monitor
     /// change) and puts a drawn dock back in the middle of it.
     pub fn place(&mut self, dev: &RenderDevice) -> Result<()> {
         let s = self.monitor.scale;
         self.area = geometry::reserve_rect(self.monitor.rect, s, self.thick + rest_swell(), self.edge_gap(), self.side);
-        // One surface big enough for any size the dock can take.
-        let more = (Lens::full(0.0).swell() * s).ceil();
-        let (mw, mh) = if self.side.is_vertical() { (more, 0.0) } else { (0.0, more) };
+        let head = self.headroom_px() as f32;
+        let (mw, mh) = if self.side.is_vertical() { (head, 0.0) } else { (0.0, head) };
         self.visual.resize_content(dev, self.area.width() as f32 + mw, self.area.height() as f32 + mh)?;
+        let _ = self.sprites.set_side(self.side, s);
         if self.dock.is_some() {
             self.lens = Lens::default();
             let dock = self.dock_for(self.parts.len, rest_swell());
@@ -665,19 +783,25 @@ impl Bar {
         if self.side.is_vertical() { (0.0, self.shoulder()) } else { (self.shoulder(), 0.0) }
     }
 
-    /// Moves the window to the dock's place `r`: a strip along the screen's
-    /// edge while the dock is tucked away, and unseen while it is gone.
+    /// Moves the input window to `r` and the click-through visual window to
+    /// `visual_rect(r)`. While tucked, the input window becomes a 2px edge
+    /// strip and the visual window hides.
     fn set_window(&mut self, r: RectI) -> Result<()> {
         let place = self.hiding.place();
+        let old_vr = self.visual_rect(self.rect);
+        let vr = self.visual_rect(r);
         let r = if place == Place::Tucked { hide::strip_rect(r, self.monitor.rect, STRIP_PX, self.side) } else { r };
         self.rect = r;
-        let show = if place == Place::Gone { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
-        // It keeps its place among the topmost windows: Windows may just be
-        // bringing the windows back (Win+D), and one it puts behind a dock
-        // that has come in front of another topmost window would stay on top
-        // of everything (#194). `raise` follows once they have settled.
+        if place == Place::Out {
+            self.sprites.shift_origin((old_vr.left - vr.left) as f32, (old_vr.top - vr.top) as f32);
+        }
+        let show_in = if place == Place::Gone { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+        let show_vis = if place == Place::Out { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
         let order = if self.is_topmost() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
-        unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | show | order)? };
+        unsafe {
+            SetWindowPos(self.visual_hwnd, Some(HWND_TOPMOST), vr.left, vr.top, vr.width(), vr.height(), SWP_NOACTIVATE | show_vis | order)?;
+            SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | show_in | order)?;
+        }
         self.moved = true;
         self.clip(None);
         Ok(())
@@ -707,7 +831,8 @@ impl Bar {
         self.dock = Some(dock);
         self.shrinking = false;
         let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), offset_in(dock, self.rect), r, self.hang, sh, false)?;
+        let off = offset_in(dock, self.visual_rect(self.rect));
+        self.visual.set_shape(size_of_rect(dock), off, r, self.hang, sh, false)?;
         self.clip(Some(dock));
         Ok(())
     }
@@ -724,6 +849,7 @@ impl Bar {
         // Never over a game that holds the screen: it would minimise (#37).
         if comes_forward(self.hiding.place(), moved) && !crate::monitors::game_holds_screen() {
             unsafe {
+                let _ = SetWindowPos(self.visual_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
@@ -770,12 +896,27 @@ impl Bar {
     }
 
     pub fn slide_in(&self) -> Result<()> {
+        let mut pt = POINT::default();
+        let cursor_along = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            if self.side.is_vertical() {
+                (pt.y - self.rect.top) as f32
+            } else {
+                (pt.x - self.rect.left) as f32
+            }
+        } else {
+            let len = if self.side.is_vertical() { self.rect.height() } else { self.rect.width() };
+            len as f32 / 2.0
+        };
+        self.sprites.emerge(cursor_along, self.monitor.scale, self.motion());
         self.visual.slide(ZERO, 1.0, false)
     }
 
     /// Off to where `hiding` says, coming from `was`.
     pub fn put_away(&mut self, was: Place) -> Result<()> {
         self.lens = Lens::default();
+        self.sprites.move_pointer(None, self.motion());
+        self.sprites.hover_status(None, self.motion());
+        self.sprites.release_pressed(self.motion());
         if let Some(rest) = self.rest.filter(|r| self.dock.is_some_and(|d| d != *r)) {
             self.jump_to(rest)?;
         }
@@ -794,7 +935,8 @@ impl Bar {
         self.shrinking = false;
         self.set_window(dock)?;
         let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), Vector2::default(), r, self.hang, sh, false)
+        let off = offset_in(dock, self.visual_rect(dock));
+        self.visual.set_shape(size_of_rect(dock), off, r, self.hang, sh, false)
     }
 
     /// Springs the dock to `dock` (see the module notes).
@@ -809,13 +951,15 @@ impl Bar {
             self.shrinking = true;
             // Growing back inside a window kept larger: all of it again.
             self.clip(None);
-            return self.visual.set_shape(size_of_rect(dock), offset_in(dock, self.rect), r, hang, sh, true);
+            let off = offset_in(dock, self.visual_rect(self.rect));
+            return self.visual.set_shape(size_of_rect(dock), off, r, hang, sh, true);
         }
-        // Growing: the glass starts where it was, inside the new window.
+        // Growing: the glass starts where it was, inside the new visual window.
         self.shrinking = false;
-        self.visual.set_shape(size_of_rect(old), offset_in(old, dock), r, hang, sh, false)?;
+        let vis_new = self.visual_rect(dock);
+        self.visual.set_shape(size_of_rect(old), offset_in(old, vis_new), r, hang, sh, false)?;
         self.set_window(dock)?;
-        self.visual.set_shape(size_of_rect(dock), Vector2::default(), r, hang, sh, true)
+        self.visual.set_shape(size_of_rect(dock), offset_in(dock, vis_new), r, hang, sh, true)
     }
 
     /// After a shrink's animation: the window follows the dock. Returns
@@ -887,15 +1031,13 @@ impl Bar {
             desktop: scene.desktop,
             status_order: self.status_order,
         };
-        let swell = rest_swell() + bump(&self.lens);
+        // Glass stays rock-solid; icons magnify in the unclipped GPU `above` layer.
+        let swell = rest_swell();
         let parts = layout_dock(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons);
         let parts = if self.full { stretch(&parts, span, vertical, self.top) } else { parts };
         let dock = self.dock_for(parts.len, swell);
-        let rest = self.dock_for(parts.len, rest_swell());
-        self.rest = Some(rest);
-        let swollen = !self.lens.at_rest() || self.dock.is_some_and(|d| across(d, vertical) != across(rest, vertical));
-        let res = if swollen { self.swell_to(dock, parts.len) } else { self.spring_to(dock) };
-        if let Err(e) = res {
+        self.rest = Some(dock);
+        if let Err(e) = self.spring_to(dock) {
             log::debug(&format!("taskbar resize failed: {e}"));
         }
         // Into window coordinates: the window can be larger than the dock.
@@ -906,82 +1048,376 @@ impl Bar {
         self.hits = hits_of(&self.parts);
     }
 
-    /// Puts the dock on `dock` at once, in a window with room for all it
-    /// may still swell; back to its own size once it has gone down.
-    fn swell_to(&mut self, dock: RectI, len: f32) -> Result<()> {
-        if self.lens.at_rest() {
-            return self.settle(dock);
-        }
-        let window = self.dock_for(len, rest_swell() + BUMP);
-        self.dock = Some(dock);
-        self.shrinking = false;
-        if self.rect != window {
-            self.set_window(window)?;
-        } else {
-            self.clip(None);
-        }
-        let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), offset_in(dock, window), r, self.hang, sh, false)
+    /// Advances any active press/release icon scale animation (legacy no-op; GPU handles clicks).
+    pub fn step_press(&mut self, _dt: f32) -> (bool, bool) {
+        (false, false)
     }
 
-    /// Advances any active press/release icon scale animation.
-    /// Returns `(needs_repaint, keep_running)`.
-    pub fn step_press(&mut self, dt: f32) -> (bool, bool) {
-        let Some(anim) = &mut self.press_anim else { return (false, false) };
-        let (changed, active) = anim.step(dt);
-        if !active && !anim.held {
-            self.press_anim = None;
+    /// Resolves a `BarHit` to its stable GPU sprite key.
+    pub fn hit_key(&self, hit: BarHit) -> Option<String> {
+        match hit {
+            BarHit::Start => Some("sys:start".into()),
+            BarHit::Search => Some("sys:search".into()),
+            BarHit::Task(g) => self.scene.as_ref()?.tasks.get(g).map(|t| format!("app:{}", t.key)),
+            BarHit::More => Some("sys:more".into()),
+            BarHit::Chevron => Some("sys:chevron".into()),
+            BarHit::Tray(k) => Some(format!("tray:{k}")),
+            BarHit::Mic => Some("sys:mic".into()),
+            BarHit::Lang => Some("sys:lang".into()),
+            BarHit::Net => Some("sys:net".into()),
+            BarHit::Sound => Some("sys:sound".into()),
+            BarHit::Quick => Some("sys:quick".into()),
+            BarHit::Battery => Some("sys:battery".into()),
+            BarHit::Clock => Some("sys:clock".into()),
+            BarHit::Desktop => Some("sys:desktop".into()),
         }
-        (changed, active)
     }
 
-    /// Paints the last scene again, where everything already is.
-    pub fn repaint(&self, dev: &RenderDevice, text: &TextCache, theme: &Theme) {
-        let (Some(scene), Some(dock)) = (&self.scene, self.dock) else { return };
+    /// Updates pointer position along the dock axis for the 240Hz GPU magnification lens.
+    pub fn move_gpu_lens(&mut self, along_px: Option<i32>) {
+        if self.hiding.place() != Place::Out {
+            return;
+        }
+        let motion = self.motion();
+        self.sprites.move_pointer(along_px.map(|p| p as f32), motion);
+    }
+
+    /// Triggers press-down squash on any dock element, plus a radial click bloom on status/tray buttons.
+    pub fn press_hit(&mut self, hit: BarHit, x_px: i32, y_px: i32, theme: &Theme) -> bool {
+        if self.hiding.place() != Place::Out {
+            return false;
+        }
+        let motion = self.motion();
         let s = self.monitor.scale;
+        if let Some(key) = self.hit_key(hit) {
+            self.sprites.poke(&key, Poke::Down, s, motion);
+        }
+        // Status & tray buttons get a clipped radial light bloom from the click point.
+        if !matches!(hit, BarHit::Start | BarHit::Search | BarHit::Task(_))
+            && let Some((cell, _)) = self.hits.iter().find(|(_, h)| *h == hit)
+        {
+            let voff = self.vis_offset();
+            let r_px = RectF {
+                x: cell.x * s + voff.x,
+                y: cell.y * s + voff.y,
+                w: cell.w * s,
+                h: cell.h * s,
+            };
+            let at_px = (x_px as f32 + voff.x, y_px as f32 + voff.y);
+            self.sprites.bloom(r_px, (HIGHLIGHT_RADIUS + 2.0) * s, at_px, theme, motion);
+        }
+        self.sprites.has_pending_gc()
+    }
+
+    pub fn release_press(&mut self) {
+        let motion = self.motion();
+        self.sprites.release_pressed(motion);
+    }
+
+    pub fn poke_key(&mut self, key: &str, poke: Poke) {
+        if self.hiding.place() != Place::Out {
+            return;
+        }
+        let motion = self.motion();
+        self.sprites.poke(key, poke, self.monitor.scale, motion);
+    }
+
+    pub fn sweep_sprites(&mut self) -> bool {
+        self.sprites.sweep_gone();
+        self.sprites.has_pending_gc()
+    }
+
+    /// Paints the static base chrome (optional hanging rim + divider) on `content`,
+    /// and reconciles all GPU compositor sprites & morphing running dots on `above`.
+    pub fn repaint(&mut self, dev: &RenderDevice, text: &TextCache, theme: &Theme) {
+        let Some(dock) = self.dock else { return };
+        let s = self.monitor.scale;
+        let voff = self.vis_offset();
         let at = offset_in(dock, self.rect);
         let (dx, dy) = self.body_start();
         let body = RectF {
-            x: at.x / s + dx,
-            y: at.y / s + dy,
+            x: (at.x + voff.x) / s + dx,
+            y: (at.y + voff.y) / s + dy,
             w: dock.width() as f32 / s - 2.0 * dx,
             h: dock.height() as f32 / s - 2.0 * dy,
         };
-        let look = Look {
-            theme,
-            side: self.side,
-            lens: self.lens,
-            hair: 1.0 / s,
-            icons: self.icons,
-            radius: self.radius_dip(),
-            draw_rim: self.hang.is_some(),
-            press: self.press_anim.map(|p| (p.hit, p.scale, p.dim(), p.hop)),
+        let div = RectF {
+            x: self.parts.divider.x + voff.x / s,
+            y: self.parts.divider.y + voff.y / s,
+            w: self.parts.divider.w,
+            h: self.parts.divider.h,
         };
-        let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| paint(p, &self.parts, body, scene, &look));
+        let side = self.side;
+        let hair = 1.0 / s;
+        let radius = self.radius_dip();
+        let draw_rim = self.hang.is_some();
+        let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| {
+            if draw_rim {
+                let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, radius, 0.0, side));
+                p.fading_stroke(&rim_path(body, radius, hair / 2.0, side), hair, RIM, lit, dark);
+            }
+            if div.w > 0.0 && div.h > 0.0 {
+                let faint = Rgba(theme.subtext.0, theme.subtext.1, theme.subtext.2, 0x50);
+                let line = if side.is_vertical() {
+                    RectF { x: div.x + div.w * 0.3, y: div.y + div.h / 2.0, w: div.w * 0.4, h: 1.0 }
+                } else {
+                    RectF { x: div.x + div.w / 2.0, y: div.y + div.h * 0.3, w: 1.0, h: div.h * 0.4 }
+                };
+                p.round_rect(line, 0.5, faint);
+            }
+        });
         if let Err(e) = res {
-            log::debug(&format!("taskbar draw failed: {e}"));
+            log::debug(&format!("taskbar base draw failed: {e}"));
+        }
+
+        let Some(scene) = self.scene.as_ref() else { return };
+        let theme_sig = hash_theme(theme, scene.accent, s, self.icons);
+        let motion = self.motion();
+        let icons = self.icons;
+        let to_px = |r: RectF| RectF { x: r.x * s + voff.x, y: r.y * s + voff.y, w: r.w * s, h: r.h * s };
+
+        let mut specs: Vec<SpriteSpec<'_>> = Vec::with_capacity(scene.tasks.len() + scene.tray.len() + 12);
+        let mut dots: Vec<DotSpec> = Vec::with_capacity(scene.tasks.len());
+
+        if has_room(self.parts.start) {
+            let cell = self.parts.start;
+            let colours = logo_colours(scene.start_logo, scene.accent);
+            let sig = sig_of((theme_sig, "start", colours));
+            specs.push(SpriteSpec {
+                key: "sys:start".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: true,
+                draw: Box::new(move |p| windows_logo(p, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, colours, icons)),
+            });
+        }
+        if let Some(cell) = self.parts.search {
+            let color = theme.text;
+            let sig = sig_of((theme_sig, "search"));
+            specs.push(SpriteSpec {
+                key: "sys:search".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: true,
+                draw: Box::new(move |p| p.icon(GLYPH_SEARCH, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, SEARCH_ICON * icons, color)),
+            });
+        }
+        for (cell, t) in self.parts.tasks.iter().zip(&scene.tasks) {
+            let cell = *cell;
+            let bmp = t.large.clone().or_else(|| t.icon.clone());
+            let bmp_ptr = bmp.as_ref().map_or(0usize, |b| b.as_raw() as usize);
+            let badge = t.badge.clone();
+            let flashing = t.flashing;
+            let accent = scene.accent;
+            let subtext = theme.subtext;
+            let sig = sig_of((theme_sig, "task", bmp_ptr, &badge, flashing));
+            let key = format!("app:{}", t.key);
+            specs.push(SpriteSpec {
+                key: key.clone(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: true,
+                draw: Box::new(move |p| {
+                    let local = RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h };
+                    if flashing {
+                        let c = Rgba(accent.0, accent.1, accent.2, FLASH_ALPHA);
+                        p.round_rect(highlight_rect(local, side, icons), HIGHLIGHT_RADIUS * icons, c);
+                    }
+                    let icon_r = centred(local, ICON * icons);
+                    match &bmp {
+                        Some(b) => p.scaled_image(b, icon_r),
+                        None => p.icon(GLYPH_APP, icon_r, ICON * 0.8 * icons, subtext),
+                    }
+                    if let Some(n) = &badge {
+                        let st = TextStyle { size: BADGE_TEXT, weight: 700, color: Rgba(0xFF, 0xFF, 0xFF, 0xFF), align: Align::Center, ..TextStyle::default() };
+                        let r = badge_rect(icon_r, p.text_width(n, &st));
+                        p.round_rect(r, BADGE_H / 2.0, BADGE_COLOR);
+                        p.text(n, r, &st);
+                    }
+                }),
+            });
+            if t.running {
+                let len = if t.active { PILL_ACTIVE } else if t.windows > 1 { PILL_MULTI } else { PILL_SINGLE };
+                let pill = pill_rect_len(cell, side, len, icons);
+                dots.push(DotSpec {
+                    key,
+                    rect_px: to_px(pill),
+                    radius_px: (PILL_THICK / 2.0) * s,
+                    color: if t.active { accent } else { theme.subtext },
+                });
+            }
+        }
+        if let Some(cell) = self.parts.more {
+            let color = theme.text;
+            let sig = sig_of((theme_sig, "more"));
+            specs.push(SpriteSpec {
+                key: "sys:more".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| p.icon(GLYPH_MORE, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, ICON * 0.75 * icons, color)),
+            });
+        }
+        if let (Some(cell), Some(open)) = (self.parts.chevron, scene.chevron) {
+            let color = theme.text;
+            let sig = sig_of((theme_sig, "chevron", open));
+            specs.push(SpriteSpec {
+                key: "sys:chevron".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| p.icon(chevron_glyph(side, open), RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, CHEVRON, color)),
+            });
+        }
+        for (idx, (cell, bmp)) in self.parts.tray.iter().zip(&scene.tray).enumerate() {
+            let cell = *cell;
+            let bmp = bmp.clone();
+            let ptr = bmp.as_ref().map_or(0usize, |b| b.as_raw() as usize);
+            let sig = sig_of((theme_sig, "tray", idx, ptr));
+            specs.push(SpriteSpec {
+                key: format!("tray:{idx}"),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| {
+                    if let Some(b) = &bmp {
+                        p.scaled_image(b, centred(RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, TRAY_ICON));
+                    }
+                }),
+            });
+        }
+        if let (Some(cell), Some(m)) = (self.parts.mic, scene.mic) {
+            let (glyph, color) = mic_look(m, scene.accent, theme);
+            let sig = sig_of((theme_sig, "mic", m.muted, m.in_use));
+            specs.push(SpriteSpec {
+                key: "sys:mic".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| p.icon(glyph, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, MIC_ICON, color)),
+            });
+        }
+        if let (Some(cell), Some(l)) = (self.parts.lang, &scene.lang) {
+            let lang = l.clone();
+            let th = theme.clone();
+            let sig = sig_of((theme_sig, "lang", &lang.lang, &lang.region, side.is_vertical()));
+            specs.push(SpriteSpec {
+                key: "sys:lang".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| language(p, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, &th, &lang, side.is_vertical())),
+            });
+        }
+        if let Some(cell) = self.parts.net {
+            let icon = scene.net.map(|n| net_look(n, theme));
+            let rates = scene.net_rates;
+            let th = theme.clone();
+            let rates_sig = rates.map(|(d, u)| (d.to_bits(), u.to_bits()));
+            let sig = sig_of((theme_sig, "net", icon.map(|(g, c)| (g, c)), rates_sig, side.is_vertical()));
+            specs.push(SpriteSpec {
+                key: "sys:net".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| {
+                    let local = RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h };
+                    match (icon, rates) {
+                        (_, Some(r)) => net_speed(p, local, icon, r, &th, side.is_vertical()),
+                        (Some((glyph, color)), None) => p.icon(glyph, local, MIC_ICON, color),
+                        (None, None) => {}
+                    }
+                }),
+            });
+        }
+        if let (Some(cell), Some(snd)) = (self.parts.sound, scene.sound) {
+            let glyph = snd.glyph();
+            let color = theme.text;
+            let sig = sig_of((theme_sig, "sound", snd.muted, snd.waves));
+            specs.push(SpriteSpec {
+                key: "sys:sound".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| p.icon(glyph, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, MIC_ICON, color)),
+            });
+        }
+        if let Some(cell) = self.parts.quick.filter(|_| scene.quick) {
+            let color = theme.text;
+            let sig = sig_of((theme_sig, "quick"));
+            specs.push(SpriteSpec {
+                key: "sys:quick".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| p.icon(GLYPH_QUICK, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, MIC_ICON, color)),
+            });
+        }
+        if let (Some(cell), Some(level)) = (self.parts.battery, scene.battery) {
+            let th = theme.clone();
+            let sig = sig_of((theme_sig, "battery", level, side.is_vertical()));
+            specs.push(SpriteSpec {
+                key: "sys:battery".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| battery(p, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, level, &th, side.is_vertical())),
+            });
+        }
+        if let (Some(cell), Some(now)) = (self.parts.clock, &scene.clock) {
+            let now = now.clone();
+            let th = theme.clone();
+            let sig = sig_of((theme_sig, "clock", &now.0, &now.1));
+            specs.push(SpriteSpec {
+                key: "sys:clock".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| clock(p, RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, &th, &now)),
+            });
+        }
+        if let Some(cell) = self.parts.desktop.filter(|_| scene.desktop_line) {
+            let faint = Rgba(theme.subtext.0, theme.subtext.1, theme.subtext.2, 0x50);
+            let sig = sig_of((theme_sig, "desktop"));
+            specs.push(SpriteSpec {
+                key: "sys:desktop".into(),
+                rect_px: to_px(cell),
+                size_dip: (cell.w, cell.h),
+                sig,
+                magnify: false,
+                draw: Box::new(move |p| p.round_rect(desktop_mark(RectF { x: 0.0, y: 0.0, w: cell.w, h: cell.h }, side), 1.0, faint)),
+            });
+        }
+
+        if let Err(e) = self.sprites.sync(dev, text, theme, s, motion, specs, dots) {
+            log::debug(&format!("taskbar sprites sync failed: {e}"));
         }
     }
 
-    /// Glides the glass highlight to the part under the pointer (or fades it).
-    /// App icons (Start, Search, Task) use macOS-style clean lift/scale without a gray backdrop mask.
-    pub fn show_hover(&mut self, part: Option<BarHit>, theme: &Theme) {
+    /// Backdrop-free icon motion hover feedback for the entire dock:
+    /// - App icons (`Start`, `Search`, `Task`) magnify via the 240Hz GPU lens.
+    /// - Status & tray buttons subtly pop in scale (`1.08x`) without any gray mask.
+    pub fn show_hover(&mut self, part: Option<BarHit>, _theme: &Theme) {
         self.hovered = part;
-        let s = self.monitor.scale;
-        let part = part.filter(|h| !matches!(h, BarHit::Start | BarHit::Search | BarHit::Task(_)));
-        let cell = part.and_then(|hv| self.hits.iter().find(|(_, h)| *h == hv)).map(|(r, hit)| {
-            let r = match hit {
-                BarHit::Tray(_) | BarHit::Chevron | BarHit::Mic | BarHit::Sound | BarHit::Quick
-                | BarHit::Battery | BarHit::Clock | BarHit::Lang | BarHit::Net => tray_highlight(*r, self.side),
-                BarHit::Desktop => wide_highlight(without_the_end(*r, self.side), self.side, self.thick - 2.0 * WIDE_INSET),
-                _ => highlight_rect(*r, self.side, 1.0),
-            };
-            RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }
-        });
-        let c = Rgba(theme.text.0, theme.text.1, theme.text.2, HOVER_ALPHA);
-        if let Err(e) = self.visual.set_highlight(cell, HIGHLIGHT_RADIUS * s, c) {
-            log::debug(&format!("taskbar hover failed: {e}"));
-        }
+        let _ = self.visual.set_highlight(None, 0.0, Rgba(0, 0, 0, 0));
+        let status_key = part
+            .filter(|h| !matches!(h, BarHit::Start | BarHit::Search | BarHit::Task(_)))
+            .and_then(|h| self.hit_key(h));
+        let motion = self.motion();
+        self.sprites.hover_status(status_key.as_deref(), motion);
     }
 
     /// What is under a client point (physical px).
@@ -1056,9 +1492,20 @@ impl Drop for Bar {
         }
         drop::refuse(self.hwnd);
         unsafe {
+            let _ = DestroyWindow(self.visual_hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+fn sig_of<T: Hash>(v: T) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn hash_theme(t: &Theme, accent: Rgba, scale: f32, icons: f32) -> u64 {
+    sig_of((t.text, t.subtext, t.tint, accent, scale.to_bits(), icons.to_bits()))
 }
 
 /// The "Show desktop" strip with the dock's end after it: the pointer pushed
@@ -1368,7 +1815,10 @@ fn icon_scale(chosen: f32, thick: f32) -> f32 {
 /// The running pill: centred along the cell, midway between the screen-edge
 /// side and the highlight; longer for the app in front.
 fn pill_rect(cell: RectF, side: Side, active: bool, zoom: f32) -> RectF {
-    let len = if active { PILL_ACTIVE } else { PILL_RUNNING };
+    pill_rect_len(cell, side, if active { PILL_ACTIVE } else { PILL_RUNNING }, zoom)
+}
+
+fn pill_rect_len(cell: RectF, side: Side, len: f32, zoom: f32) -> RectF {
     let across = if side.is_vertical() { cell.w } else { cell.h };
     let inset = ((across - highlight_rect(cell, side, zoom).w) / 2.0 - PILL_THICK) / 2.0;
     if side.is_vertical() {
@@ -1641,7 +2091,7 @@ mod tests {
             battery: Some((80, true)), net: Some(Net::Wired), net_rates: Some((1.0, 2.0)),
             sound: Some(Sound::of(0.5, false)), quick: true, tray: vec![None], chevron: Some(false),
             desktop: true, desktop_line: true,
-            tasks: vec![TaskCell { icon: None, large: None, running: true, active: false, flashing: false, badge: None }],
+            tasks: vec![TaskCell { key: "test".into(), icon: None, large: None, windows: 1, running: true, active: false, flashing: false, badge: None }],
         };
         let main = make().with_tray(true);
         let second = make().with_tray(false);
@@ -1815,10 +2265,12 @@ mod tests {
     /// The dock with made-up apps, at the bottom of `h` DIP.
     fn picture(name: &str, h: f32, lens: impl Fn(f32) -> Lens) {
         use crate::ui::painter::shot;
-        let app = |p: &mut Painter, glyph, c, (running, active), badge: Option<&str>| TaskCell {
+        let app = |p: &mut Painter, glyph: char, c, (running, active), badge: Option<&str>| TaskCell {
+            key: format!("app-{}", glyph as u32),
             icon: Some(shot::app_icon(p, 40, glyph, c)),
             large: Some(shot::app_icon(p, 80, glyph, c)),
             badge: badge.map(Into::into),
+            windows: usize::from(running),
             running,
             active,
             flashing: false,

@@ -29,12 +29,14 @@ pub mod jumplist;
 pub mod layout;
 pub mod lang;
 pub mod lens;
+pub mod motion;
 pub mod numkeys;
 pub mod peek;
 mod peekbar;
 mod quick;
 pub mod pins;
 mod relaunch;
+pub mod sprites;
 pub mod tasks;
 mod tip;
 pub mod tray;
@@ -91,6 +93,9 @@ use watchdog::Watchdog;
 /// Between the dock's strip and Windows' Search moved clear of it.
 const SEARCH_GAP_DIP: f32 = 8.0;
 const TIMER_CLOCK: usize = 1;
+/// Sweeps finished GPU bloom / exit visuals from the compositor tree.
+const TIMER_SPRITE_GC: usize = 19;
+const SPRITE_GC_MS: u32 = 600;
 /// Drops flyouts once their closing fade is over.
 const TIMER_FADE: usize = 2;
 /// After Explorer came back: hides its taskbar again as it finishes starting.
@@ -445,7 +450,8 @@ fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     h.cfg = cfg.taskbar.clone();
     PACE.with(|p| p.set(h.cfg.speed.pace()));
     for b in &mut h.bars {
-        b.visual.set_pace(h.cfg.speed.pace());
+        b.set_pace(h.cfg.speed.pace());
+        b.set_zoom(h.cfg.zoom);
         b.set_status_order(&h.cfg.status_order);
         b.set_radius(h.cfg.radius_dip());
     }
@@ -863,6 +869,7 @@ impl Host {
                 log::debug(&format!("taskbar theme failed: {e}"));
             }
         }
+        self.redraw_all();
     }
 
     fn scene(&mut self, i: usize) -> BarScene {
@@ -898,6 +905,7 @@ impl Host {
         }
         let scene = self.scene(i);
         self.bars[i].draw(&self.dev, &self.text, &self.theme, scene);
+        self.arm_sprite_gc(i);
         if self.main_bar() == Some(i) {
             self.publish_tray_rects_for(Some(i));
         }
@@ -1185,8 +1193,14 @@ impl Host {
         self.redraw_all();
     }
 
-    /// The pointer is at `at` (px along dock `i`), or has left it: the icons
-    /// grow or shrink on display VSync (`WM_APP_FRAME`), coalescing raw mouse moves.
+    fn arm_sprite_gc(&self, i: usize) {
+        if self.bars[i].sprites.has_pending_gc() {
+            unsafe {
+                SetTimer(Some(self.bars[i].hwnd), TIMER_SPRITE_GC, SPRITE_GC_MS, None);
+            }
+        }
+    }
+
     fn move_lens(&mut self, i: usize, at: Option<i32>) {
         let b = &mut self.bars[i];
         if b.hiding.place() != Place::Out {
@@ -1196,94 +1210,35 @@ impl Host {
             Some(px) if self.cfg.zoom => lens::Lens { at: px as f32 / b.monitor.scale, on: true, ..b.lens },
             _ => lens::Lens { on: false, ..b.lens },
         };
-        if next == b.lens {
-            return;
-        }
         let turned = next.on != b.lens.on;
         b.lens = next;
-        b.lens_dirty = true;
         if turned && next.on {
-            // Come in over a gap between buttons, no part armed the leave
-            // message: without it the dock stayed swollen against the
-            // windows above it (#37) and kept a stale highlight.
             track_leave(b.hwnd, TME_LEAVE);
         }
-        if b.lens_frames.is_none() {
-            b.lens_last = Some(std::time::Instant::now());
-            b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
-        }
+        b.move_gpu_lens(at.filter(|_| self.cfg.zoom));
     }
 
-    fn on_lens_frame_hwnd(&mut self, key: isize) {
-        if let Some(i) = self.bars.iter().position(|b| b.hwnd.0 as isize == key) {
-            self.on_lens_frame(i);
-        }
-    }
+    fn on_lens_frame_hwnd(&mut self, _key: isize) {}
 
-    fn start_press_anim(&mut self, i: usize, hit: BarHit) {
-        let launch_bounce = match hit {
-            BarHit::Task(g) => self.bar_groups(i).get(g).is_some_and(|grp| grp.windows.is_empty()),
-            _ => false,
-        };
-        let b = &mut self.bars[i];
-        if b.hiding.place() != Place::Out {
-            return;
-        }
-        let mut anim = bar::PressAnim::pressed(hit, launch_bounce);
-        // Take one immediate micro-step and repaint right on mouse-down for zero-latency feel.
-        anim.step(1.0 / 120.0);
-        b.press_anim = Some(anim);
-        b.repaint(&self.dev, &self.text, &self.theme);
-        if b.lens_frames.is_none() {
-            b.lens_last = Some(std::time::Instant::now());
-            b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
+    fn start_press_anim(&mut self, i: usize, hit: BarHit, x: i32, y: i32) {
+        if self.bars[i].press_hit(hit, x, y, &self.theme) {
+            self.arm_sprite_gc(i);
         }
     }
 
     fn release_press_anim(&mut self, i: usize) {
-        let b = &mut self.bars[i];
-        if let Some(anim) = &mut b.press_anim {
-            if anim.held {
-                anim.release();
-                b.lens_dirty = true;
-                if b.lens_frames.is_none() {
-                    b.lens_last = Some(std::time::Instant::now());
-                    b.lens_frames = Some(crate::ui::glide::Frames::start(b.hwnd.0 as isize, WM_APP_FRAME));
-                }
-            }
-        }
+        self.bars[i].release_press();
     }
 
-    fn on_lens_frame(&mut self, i: usize) {
-        let now = std::time::Instant::now();
-        let b = &mut self.bars[i];
-        if let Some(f) = &b.lens_frames {
-            f.done();
-        }
-        if b.hiding.place() != Place::Out {
-            b.lens_frames = None;
-            b.lens_last = None;
-            b.lens_dirty = false;
-            b.press_anim = None;
-            return;
-        }
-        let dt = b.lens_last.replace(now).map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f32());
-        let pace = self.cfg.speed.pace();
-        let (press_changed, press_active) = b.step_press(dt);
-        if let Some(l) = b.lens.step_dt(dt, pace) {
-            b.lens = l;
-            b.lens_dirty = false;
-            b.draw_lens(&self.dev, &self.text, &self.theme);
-        } else if press_changed || std::mem::take(&mut b.lens_dirty) {
-            b.repaint(&self.dev, &self.text, &self.theme);
-        } else if !press_active {
-            b.lens_frames = None;
-            b.lens_last = None;
-        }
-    }
+    fn on_lens_frame(&mut self, _i: usize) {}
 
-    fn on_lens_timer(&mut self, i: usize) {
-        self.on_lens_frame(i);
+    fn on_lens_timer(&mut self, _i: usize) {}
+
+    fn dip_group_on_bars(&mut self, group_key: &str) {
+        let key = format!("app:{group_key}");
+        for b in &mut self.bars {
+            b.poke_key(&key, sprites::Poke::Dip);
+        }
     }
 
     /// Runs `f` on the task list and redraws when a button changed (a title
@@ -1306,7 +1261,13 @@ impl Host {
                 self.look_again();
             }
             Some(ShellEvent::Redraw(w)) => self.on_window(w),
-            Some(ShellEvent::Destroyed(w)) => self.update_tasks(|t| t.remove(w)),
+            Some(ShellEvent::Destroyed(w)) => {
+                let closed_key = self.tasks.group_of(w).map(|idx| self.tasks.groups()[idx].key.clone());
+                self.update_tasks(|t| t.remove(w));
+                if let Some(k) = closed_key {
+                    self.dip_group_on_bars(&k);
+                }
+            }
             // Our own dock, menus and flyouts coming forward change nothing.
             Some(ShellEvent::Activated(Some(h))) if self.is_ours(h) => {}
             Some(ShellEvent::Activated(w)) => {
@@ -1353,10 +1314,18 @@ impl Host {
     /// Re-reads one window: it gains, keeps or loses its button.
     fn on_window(&mut self, w: isize) {
         let task = winwatch::task(HWND(w as *mut _));
+        let closed_key = if task.is_none() {
+            self.tasks.group_of(w).map(|idx| self.tasks.groups()[idx].key.clone())
+        } else {
+            None
+        };
         self.update_tasks(|t| match task {
             Some(tw) => t.upsert(tw),
             None => t.remove(w),
         });
+        if let Some(k) = closed_key {
+            self.dip_group_on_bars(&k);
+        }
     }
 
     /// The docks come in front a moment from now; asked again, later still.
@@ -1494,8 +1463,8 @@ impl Host {
                 self.quick_was_open = matches!(hit, Some(BarHit::Battery | BarHit::Quick | BarHit::Sound)) && quick::is_open();
                 self.start_was_open = hit == Some(BarHit::Start) && winwatch::start_is_open();
                 self.search_was_open = hit == Some(BarHit::Search) && winwatch::search_is_open();
-                if let Some(h @ (BarHit::Start | BarHit::Search | BarHit::Task(_))) = hit {
-                    self.start_press_anim(i, h);
+                if let Some(h) = hit {
+                    self.start_press_anim(i, h, x, y);
                 }
                 self.on_press(i, x, y);
             }
@@ -1539,8 +1508,20 @@ impl Host {
                     Some(BarHit::More) => self.more_menu(i),
                     Some(BarHit::Lang) => self.lang_menu(i),
                     Some(BarHit::Net) => self.toggle_speed(i),
-                    Some(BarHit::Start) if self.start_was_open => winwatch::close_start(),
-                    Some(BarHit::Search) if self.search_was_open => winwatch::close_search(),
+                    Some(BarHit::Start) if self.start_was_open => {
+                        self.bars[i].poke_key("sys:start", sprites::Poke::Dip);
+                        winwatch::close_start();
+                    }
+                    Some(BarHit::Search) if self.search_was_open => {
+                        self.bars[i].poke_key("sys:search", sprites::Poke::Dip);
+                        winwatch::close_search();
+                    }
+                    Some(h @ (BarHit::Start | BarHit::Search)) => {
+                        if let Some(k) = self.bars[i].hit_key(h) {
+                            self.bars[i].poke_key(&k, sprites::Poke::Hop(sprites::STEP_DIP));
+                        }
+                        click(h, &self.tx, self.cfg.battery, self.quick_was_open);
+                    }
                     Some(h) => click(h, &self.tx, self.cfg.battery, self.quick_was_open),
                     None => {}
                 }
@@ -1576,6 +1557,13 @@ impl Host {
             }
             WM_TIMER if wp.0 == TIMER_CLOCK => self.tick(),
             WM_TIMER if wp.0 == TIMER_FADE => self.drop_faded(),
+            WM_TIMER if wp.0 == TIMER_SPRITE_GC => {
+                if !self.bars[i].sweep_sprites() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.bars[i].hwnd), TIMER_SPRITE_GC);
+                    }
+                }
+            }
             WM_APP_ANIM_DONE => self.on_anim_done(hwnd.0 as isize),
             WM_APP_TASKS => self.on_window(wp.0 as isize),
             WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => self.refresh_battery(),
@@ -1778,7 +1766,7 @@ mod tests {
 
     #[test]
     fn the_dock_timers_never_share_an_id() {
-        let ids = [TIMER_CLOCK, TIMER_FADE, TIMER_EXPLORER, TIMER_LENS, TIMER_LOOK, TIMER_SPACE, TIMER_DEAD, TIMER_LANG, TIMER_NET, TIMER_LANG_WATCH, TIMER_NET_LIVE, TIMER_TRAY_MENU, TIMER_RAISE];
+        let ids = [TIMER_CLOCK, TIMER_FADE, TIMER_EXPLORER, TIMER_LENS, TIMER_LOOK, TIMER_SPACE, TIMER_DEAD, TIMER_LANG, TIMER_NET, TIMER_LANG_WATCH, TIMER_NET_LIVE, TIMER_TRAY_MENU, TIMER_RAISE, TIMER_SPRITE_GC];
         let mut seen = std::collections::HashSet::new();
         assert!(ids.iter().all(|i| seen.insert(*i)), "{ids:?}");
         // Win+Space changes it without a reliable word from Windows (#37),

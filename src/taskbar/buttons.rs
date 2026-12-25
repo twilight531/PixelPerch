@@ -429,9 +429,11 @@ impl Host {
             let large = if self.cfg.zoom { self.icons.get_zoom(&self.dev, &g.key, &sources, px, large_px) } else { None };
             let unread = if self.cfg.badges { self.badges.count(&self.app_ids(g)) } else { 0 };
             out.push(TaskCell {
+                key: g.key.clone(),
                 icon,
                 large,
                 badge: badges::label(unread),
+                windows: g.windows.len(),
                 running: !g.windows.is_empty(),
                 active: active.is_some_and(|a| g.windows.contains(&a)),
                 flashing: g.flashing,
@@ -589,11 +591,22 @@ impl Host {
     /// windows flyout).
     pub(super) fn click_task(&mut self, i: usize, g: usize, anchor: Option<RectI>) {
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
+        let key = format!("app:{}", group.key);
         match click_action(&group, self.tasks.active(), winwatch::is_minimised) {
-            TaskClick::Launch => self.launch_group(&group),
-            TaskClick::Activate(h) => winwatch::activate(h),
-            TaskClick::Minimize(h) => winwatch::minimize(h),
+            TaskClick::Launch => {
+                self.bars[i].poke_key(&key, super::sprites::Poke::Hop(super::sprites::LEAP_DIP));
+                self.launch_group(&group);
+            }
+            TaskClick::Activate(h) => {
+                self.bars[i].poke_key(&key, super::sprites::Poke::Hop(super::sprites::STEP_DIP));
+                winwatch::activate(h);
+            }
+            TaskClick::Minimize(h) => {
+                self.bars[i].poke_key(&key, super::sprites::Poke::Dip);
+                winwatch::minimize(h);
+            }
             TaskClick::Choose => {
+                self.bars[i].poke_key(&key, super::sprites::Poke::Hop(super::sprites::STEP_DIP));
                 // More windows than fit as previews are listed instead.
                 if let Some(a) = anchor
                     && !(g < self.bars[i].shown_tasks() && self.show_peek(i, g))
@@ -1481,7 +1494,7 @@ impl Host {
     /// Whether `h` is one of our own windows (their activation isn't a
     /// window change for the dock).
     pub(super) fn is_ours(&self, h: isize) -> bool {
-        self.bars.iter().any(|b| b.hwnd.0 as isize == h)
+        self.bars.iter().any(|b| b.hwnd.0 as isize == h || b.visual_hwnd.0 as isize == h)
             || self.peek.as_ref().is_some_and(|p| p.hwnd.0 as isize == h)
             || self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == h)
             || self.submenu.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == h)
