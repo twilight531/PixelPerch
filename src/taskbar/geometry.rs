@@ -158,8 +158,46 @@ pub fn clear_of(panel: RectI, area: RectI, screen: RectI, side: Side, gap: i32) 
     (spot != (x, y)).then_some(spot)
 }
 
+/// Trims a screen-spanning shell overlay (Windows 11's Start `CoreWindow`,
+/// which fills `screen` minus Windows' default 48 px taskbar) so its edge
+/// stops clear of `area` on `side` instead of overlapping our taller floating
+/// dock during its open/close slide animation.
+pub fn trim_clear_of(panel: RectI, area: RectI, side: Side) -> Option<RectI> {
+    const MIN_SPAN: i32 = 120;
+    let across = |a0: i32, a1: i32, b0: i32, b1: i32| a0 < b1 && b0 < a1;
+    let next = match side {
+        Side::Bottom if across(panel.left, panel.right, area.left, area.right) && panel.bottom > area.top && area.top - panel.top >= MIN_SPAN => {
+            RectI { bottom: area.top, ..panel }
+        }
+        Side::Top if across(panel.left, panel.right, area.left, area.right) && panel.top < area.bottom && panel.bottom - area.bottom >= MIN_SPAN => {
+            RectI { top: area.bottom, ..panel }
+        }
+        Side::Left if across(panel.top, panel.bottom, area.top, area.bottom) && panel.left < area.right && panel.right - area.right >= MIN_SPAN => {
+            RectI { left: area.right, ..panel }
+        }
+        Side::Right if across(panel.top, panel.bottom, area.top, area.bottom) && panel.right > area.left && area.left - panel.left >= MIN_SPAN => {
+            RectI { right: area.left, ..panel }
+        }
+        _ => panel,
+    };
+    (next != panel).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_overlay_is_trimmed_clear_of_the_dock_on_every_edge() {
+        use super::{Side, trim_clear_of};
+        use crate::layout::RectI;
+        let r = |left, top, right, bottom| RectI { left, top, right, bottom };
+        let start = r(0, 0, 2048, 1104);
+        assert_eq!(trim_clear_of(start, r(0, 1090, 2048, 1152), Side::Bottom), Some(r(0, 0, 2048, 1090)));
+        assert_eq!(trim_clear_of(r(0, 0, 2048, 1090), r(0, 1090, 2048, 1152), Side::Bottom), None);
+        assert_eq!(trim_clear_of(start, r(0, 0, 2048, 60), Side::Top), Some(r(0, 60, 2048, 1104)));
+        assert_eq!(trim_clear_of(start, r(0, 0, 60, 1152), Side::Left), Some(r(60, 0, 2048, 1104)));
+        assert_eq!(trim_clear_of(start, r(1988, 0, 2048, 1152), Side::Right), Some(r(0, 0, 1988, 1104)));
+    }
+
     #[test]
     fn search_is_lifted_just_clear_of_the_dock_and_left_alone_when_clear() {
         use super::{Side, clear_of};

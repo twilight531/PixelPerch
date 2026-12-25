@@ -468,6 +468,7 @@ fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     h.redraw_all();
     h.keep_space();
     h.refresh_hiding();
+    h.keep_start_clear();
 }
 
 /// Events the bar reacts to.
@@ -670,6 +671,7 @@ impl Host {
         NOTES.with_borrow(|n| h.badges.update(n));
         h.redraw_all();
         h.refresh_hiding();
+        h.keep_start_clear();
         h.arm_clock();
         h.arm_live_speed();
         h.watch_power();
@@ -1028,6 +1030,7 @@ impl Host {
         self.check_explorer();
         self.refresh_hiding();
         self.keep_search_clear();
+        self.keep_start_clear();
         // Also called as the front window moves: the rest is only for a new one.
         let front = winwatch::foreground();
         if front != self.front {
@@ -1070,6 +1073,29 @@ impl Host {
         });
     }
 
+    /// Windows 11's Start menu `CoreWindow` assumes a 48 px taskbar; our taller
+    /// floating dock rises above that line, so Start's open/close slide would
+    /// paint over the dock's top rim and slice the hopping Start logo.
+    fn keep_start_clear(&self) {
+        winwatch::trim_start(|panel| {
+            let cx = (panel.left + panel.right) / 2;
+            let cy = (panel.top + panel.bottom) / 2;
+            let bar = self.bars.iter().find(|b| {
+                let m = b.monitor.rect;
+                cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom
+            })?;
+            let pad = (4.0 * bar.monitor.scale).round() as i32;
+            let dock = bar.dock().unwrap_or(bar.area);
+            let clear_area = match bar.side {
+                Side::Bottom => RectI { top: bar.area.top.min(dock.top - pad), ..bar.area },
+                Side::Top => RectI { bottom: bar.area.bottom.max(dock.bottom + pad), ..bar.area },
+                Side::Left => RectI { right: bar.area.right.max(dock.right + pad), ..bar.area },
+                Side::Right => RectI { left: bar.area.left.min(dock.left - pad), ..bar.area },
+            };
+            geometry::trim_clear_of(panel, clear_area, bar.side)
+        });
+    }
+
     fn on_displays_changed(&mut self) {
         let all = monitors::enumerate();
         let wanted = geometry::wanted_monitors(&all, self.cfg.monitors);
@@ -1094,6 +1120,7 @@ impl Host {
         self.fading.clear();
         self.redraw_all();
         self.refresh_hiding();
+        self.keep_start_clear();
         self.arm_live_speed();
         self.report_to_first_bar();
     }
@@ -1313,6 +1340,9 @@ impl Host {
 
     /// Re-reads one window: it gains, keeps or loses its button.
     fn on_window(&mut self, w: isize) {
+        if winwatch::is_start_window(w) {
+            self.keep_start_clear();
+        }
         let task = winwatch::task(HWND(w as *mut _));
         let closed_key = if task.is_none() {
             self.tasks.group_of(w).map(|idx| self.tasks.groups()[idx].key.clone())
@@ -1517,6 +1547,9 @@ impl Host {
                         winwatch::close_search();
                     }
                     Some(h @ (BarHit::Start | BarHit::Search)) => {
+                        if h == BarHit::Start {
+                            self.keep_start_clear();
+                        }
                         if let Some(k) = self.bars[i].hit_key(h) {
                             self.bars[i].poke_key(&k, sprites::Poke::Hop(sprites::STEP_DIP));
                         }

@@ -397,6 +397,45 @@ pub fn open_start() {
     }
 }
 
+/// Whether raw window handle `h` belongs to Windows' Start menu host.
+pub fn is_start_window(h: isize) -> bool {
+    let hwnd = HWND(h as *mut _);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    exe_path(pid).and_then(|p| panel_of_exe(&p)) == Some(ShellPanel::Start)
+}
+
+/// Trims Windows 11's Start menu `CoreWindow` (even while cloaked) so its
+/// open/close slide animation never overlaps our floating dock or clips the
+/// hopping Start logo.
+pub fn trim_start(mut spot: impl FnMut(RectI) -> Option<RectI>) {
+    unsafe {
+        let mut after: Option<HWND> = None;
+        while let Ok(hwnd) = FindWindowExW(None, after, w!("Windows.UI.Core.CoreWindow"), None) {
+            if hwnd.is_invalid() {
+                break;
+            }
+            after = Some(hwnd);
+            if !is_start_window(hwnd.0 as isize) {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+                continue;
+            }
+            let rect = RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+            if let Some(next) = spot(rect)
+                && let Err(e) = SetWindowPos(hwnd, None, next.left, next.top, next.width(), next.height(), SWP_NOZORDER | SWP_NOACTIVATE)
+            {
+                crate::log::debug(&format!("taskbar: start overlay stays where it is: {e}"));
+            }
+        }
+    }
+}
+
 /// Moves Search, when it is in front, to `spot` (its new top-left, physical
 /// px). Windows keeps it there the next times it opens.
 pub fn move_search(spot: impl FnOnce(RectI) -> Option<(i32, i32)>) {
