@@ -53,6 +53,7 @@ pub struct IslandVisual {
     geometry: CompositionRoundedRectangleGeometry,
     /// Hardware-vector 1px gradient glass rim outside `island`'s clip.
     rim: ShapeVisual,
+    rim_geo: CompositionRoundedRectangleGeometry,
     rim_shape: CompositionSpriteShape,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
@@ -302,13 +303,7 @@ impl IslandVisual {
         follow_r.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
         geometry.StartAnimation(&HSTRING::from("CornerRadius"), &follow_r)?;
 
-        // Lock the 1px vector rim right onto `island`'s snapped pixels (inset 0.5px).
-        let rim_off = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(island.Offset.X + 0.5, island.Offset.Y + 0.5)"))?;
-        rim_off.SetReferenceParameter(&HSTRING::from("island"), &island)?;
-        rim_geo.StartAnimation(&HSTRING::from("Offset"), &rim_off)?;
-        let rim_sz = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(Max(island.Size.X - 1.0, 0.0), Max(island.Size.Y - 1.0, 0.0))"))?;
-        rim_sz.SetReferenceParameter(&HSTRING::from("island"), &island)?;
-        rim_geo.StartAnimation(&HSTRING::from("Size"), &rim_sz)?;
+        // Lock the 1px vector rim's corner radius to `motion.radius` (Offset & Size bound in `bind_body_clip`).
         let rim_rad = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(Max(m.radius.X - 0.5, 0.0), Max(m.radius.Y - 0.5, 0.0))"))?;
         rim_rad.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
         rim_geo.StartAnimation(&HSTRING::from("CornerRadius"), &rim_rad)?;
@@ -330,6 +325,7 @@ impl IslandVisual {
             island,
             geometry,
             rim,
+            rim_geo,
             rim_shape,
             backdrop,
             tint,
@@ -555,6 +551,41 @@ impl IslandVisual {
         sz.SetScalarParameter(&HSTRING::from("s"), sh)?;
         self.geometry.StartAnimation(&HSTRING::from("Size"), &sz)?;
 
+        // Match the hardware-vector 1px glass rim to both floating and hanging shapes.
+        let (rim_off_expr, rim_sz_expr) = match hang {
+            None => (
+                "Vector2(island.Offset.X + s + 0.5, island.Offset.Y + 0.5)",
+                "Vector2(Max(0.0, island.Size.X - 2.0 * s - 1.0), Max(0.0, island.Size.Y - 1.0))",
+            ),
+            Some(Edge::Top) => (
+                "Vector2(island.Offset.X + s + 0.5, island.Offset.Y - m.radius.Y + 0.5)",
+                "Vector2(Max(0.0, island.Size.X - 2.0 * s - 1.0), Max(0.0, island.Size.Y + m.radius.Y - 1.0))",
+            ),
+            Some(Edge::Bottom) => (
+                "Vector2(island.Offset.X + s + 0.5, island.Offset.Y + 0.5)",
+                "Vector2(Max(0.0, island.Size.X - 2.0 * s - 1.0), Max(0.0, island.Size.Y + m.radius.Y - 1.0))",
+            ),
+            Some(Edge::Left) => (
+                "Vector2(island.Offset.X - m.radius.X + 0.5, island.Offset.Y + s + 0.5)",
+                "Vector2(Max(0.0, island.Size.X + m.radius.X - 1.0), Max(0.0, island.Size.Y - 2.0 * s - 1.0))",
+            ),
+            Some(Edge::Right) => (
+                "Vector2(island.Offset.X + 0.5, island.Offset.Y + s + 0.5)",
+                "Vector2(Max(0.0, island.Size.X + m.radius.X - 1.0), Max(0.0, island.Size.Y - 2.0 * s - 1.0))",
+            ),
+        };
+        let roff = c.CreateExpressionAnimationWithExpression(&HSTRING::from(rim_off_expr))?;
+        roff.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+        roff.SetReferenceParameter(&HSTRING::from("m"), &self.motion)?;
+        roff.SetScalarParameter(&HSTRING::from("s"), sh)?;
+        self.rim_geo.StartAnimation(&HSTRING::from("Offset"), &roff)?;
+
+        let rsz = c.CreateExpressionAnimationWithExpression(&HSTRING::from(rim_sz_expr))?;
+        rsz.SetReferenceParameter(&HSTRING::from("island"), &self.island)?;
+        rsz.SetReferenceParameter(&HSTRING::from("m"), &self.motion)?;
+        rsz.SetScalarParameter(&HSTRING::from("s"), sh)?;
+        self.rim_geo.StartAnimation(&HSTRING::from("Size"), &rsz)?;
+
         self.clip_mode = Some((hang, sh));
         Ok(())
     }
@@ -565,7 +596,7 @@ impl IslandVisual {
         let off3 = Vector3 { x: offset.x, y: offset.y, z: 0.0 };
         let sh = if hang.is_some() { shoulder.round() } else { 0.0 };
         self.shoulders.set_size(hang.unwrap_or(Edge::Top), sh)?;
-        self.rim.SetIsVisible(hang.is_none() && rad > 0.0)?;
+        self.rim.SetIsVisible(rad > 0.0)?;
         self.bind_body_clip(hang, sh)?;
         let snap = std::mem::take(&mut self.snap_content);
         if self.content_from_island {

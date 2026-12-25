@@ -1002,20 +1002,13 @@ impl Bar {
     pub fn show_hover(&mut self, part: Option<BarHit>, theme: &Theme) {
         self.hovered = part;
         let s = self.monitor.scale;
-        let vertical = self.side.is_vertical();
         let part = part.filter(|h| !matches!(h, BarHit::Start | BarHit::Search | BarHit::Task(_)));
-        let full = self.lens.on.then(|| self.thick + rest_swell() + BUMP);
         let cell = part.and_then(|hv| self.hits.iter().find(|(_, h)| *h == hv)).map(|(r, hit)| {
-            let cell = match full {
-                Some(t) if vertical => RectF { x: 0.0, w: t, ..*r },
-                Some(t) => RectF { y: 0.0, h: t, ..*r },
-                None => *r,
-            };
             let r = match hit {
                 BarHit::Tray(_) | BarHit::Chevron | BarHit::Mic | BarHit::Sound | BarHit::Quick
-                | BarHit::Battery | BarHit::Clock | BarHit::Lang | BarHit::Net => tray_highlight(cell, self.side),
-                BarHit::Desktop => wide_highlight(without_the_end(cell, self.side), self.side, self.thick - 2.0 * WIDE_INSET),
-                _ => highlight_rect(cell, self.side, 1.0),
+                | BarHit::Battery | BarHit::Clock | BarHit::Lang | BarHit::Net => tray_highlight(*r, self.side),
+                BarHit::Desktop => wide_highlight(without_the_end(*r, self.side), self.side, self.thick - 2.0 * WIDE_INSET),
+                _ => highlight_rect(*r, self.side, 1.0),
             };
             RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }
         });

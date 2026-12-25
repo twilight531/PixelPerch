@@ -22,38 +22,6 @@ use super::{winwatch, workarea};
 use crate::layout::RectI;
 use crate::log;
 
-/// Previous `TaskmanWindow` (`Shell_TrayWnd`) saved while PixelPerch replaces
-/// Windows' taskbar so `HSHELL_GETMINRECT` routes minimize animations to our dock.
-pub fn claim_taskman(hwnd: HWND) -> Option<HWND> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::core::{BOOL, s};
-    type GetFn = unsafe extern "system" fn() -> HWND;
-    type SetFn = unsafe extern "system" fn(HWND) -> BOOL;
-    unsafe {
-        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
-        let get_fn: GetFn = std::mem::transmute(GetProcAddress(user32, s!("GetTaskmanWindow"))?);
-        let set_fn: SetFn = std::mem::transmute(GetProcAddress(user32, s!("SetTaskmanWindow"))?);
-        let prev = get_fn();
-        let ok = set_fn(hwnd).as_bool();
-        log::debug(&format!("taskbar: SetTaskmanWindow({:?}) -> {ok} (prev={prev:?})", hwnd));
-        ok.then_some(prev)
-    }
-}
-
-pub fn restore_taskman(prev: HWND) {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::core::{BOOL, s};
-    type SetFn = unsafe extern "system" fn(HWND) -> BOOL;
-    unsafe {
-        if let Ok(user32) = GetModuleHandleW(w!("user32.dll"))
-            && let Some(p) = GetProcAddress(user32, s!("SetTaskmanWindow"))
-        {
-            let set_fn: SetFn = std::mem::transmute(p);
-            let _ = set_fn(prev);
-        }
-    }
-}
-
 /// What to put back when Windows' bar is restored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Marker {

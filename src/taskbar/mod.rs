@@ -274,8 +274,6 @@ struct Host {
     tx: EventSender,
     text: TextCache,
     bars: Vec<Bar>,
-    /// Windows' previous TaskmanWindow (`Shell_TrayWnd`), restored on drop.
-    prev_taskman: Option<HWND>,
     /// What to put back in Windows (Real mode, once Windows' bar is hidden).
     marker: Option<Marker>,
     /// Keeps Windows' taskbar hidden meanwhile.
@@ -590,7 +588,6 @@ impl Host {
             tx: tx.clone(),
             text: TextCache::default(),
             bars: Vec::new(),
-            prev_taskman: None,
             marker: None,
             keeper: None,
             watchdog: None,
@@ -656,11 +653,6 @@ impl Host {
         h.keep_space();
         h.load_pins();
         h.watch_tasks();
-        if mode == Mode::Real
-            && let Some(first) = h.bars.first()
-        {
-            h.prev_taskman = explorer::claim_taskman(first.hwnd);
-        }
         for w in winwatch::enum_tasks() {
             h.tasks.upsert(w);
         }
@@ -735,9 +727,6 @@ impl Host {
         self.icons.clear();
         self.unwatch_power();
         self.unwatch_tasks();
-        if let Some(prev) = self.prev_taskman.take() {
-            explorer::restore_taskman(prev);
-        }
         self.bars.clear();
         self.add_bars(geometry::wanted_monitors(&monitors::enumerate(), self.cfg.monitors));
         self.report_to_first_bar();
@@ -1730,9 +1719,6 @@ impl Drop for Host {
         if let Some(w) = self.watching.take() {
             winwatch::stop(HWND(w as *mut _));
             SHELL_MSG.set(0);
-        }
-        if let Some(prev) = self.prev_taskman.take() {
-            explorer::restore_taskman(prev);
         }
         self.bars.clear();
         self.keeper = None;
