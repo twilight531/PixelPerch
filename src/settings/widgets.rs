@@ -53,8 +53,6 @@ pub const INSET: f32 = 18.0;
 /// A card's layer over the window, and its fine darker edge.
 const CARD_FILL: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0x0D);
 const CARD_EDGE: Rgba = Rgba(0, 0, 0, 0x38);
-/// The knob of a switch that is on: text on the accent colour.
-const INK: Rgba = Rgba(0, 0, 0, 0xFF);
 /// A slider's thumb.
 const THUMB: Rgba = Rgba(0x45, 0x45, 0x45, 0xFF);
 
@@ -161,7 +159,7 @@ pub fn switch_at(p: &mut Painter, right: f32, cy: f32, on: f32, look: Look) -> R
     }
     let (k, kr) = knob(t, on, look);
     let off = faint(if look == Look::Idle { 0xC5 } else { 0xE6 });
-    p.round_rect(k, kr, blend(off, INK, on));
+    p.round_rect(k, kr, blend(off, p.theme.accent.on_color(), on));
     t
 }
 

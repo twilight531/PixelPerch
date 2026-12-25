@@ -69,14 +69,13 @@ pub struct IslandVisual {
     tabs_layer: ContainerVisual,
     /// Panel body motion stage inside `stage` (performs directional X slide on tab switch).
     panel_stage: ContainerVisual,
-    /// Gliding glass tile highlight + 1px specular border + Squeeze inside `panel_stage`.
-    tile_hl: ShapeVisual,
-    tile_hl_geo: CompositionRoundedRectangleGeometry,
-    tile_hl_shape: CompositionSpriteShape,
-    tile_hl_rect: Option<(crate::layout::RectF, f32)>,
-    /// Radial click blooms clipped inside pressed tiles/buttons.
+    /// In-place cross-fading tile highlights above `content` (never chases the cursor).
+    tile_hl_layer: ContainerVisual,
+    tile_hl_active: Option<(ShapeVisual, CompositionRoundedRectangleGeometry, crate::layout::RectF, f32)>,
+    /// Radial click blooms clipped inside pressed tiles/buttons (above `content`).
     bloom_layer: ContainerVisual,
-    blooms: Vec<(Visual, Instant)>,
+    /// Fading-out tile highlights and click blooms awaiting removal.
+    ephemeral: Vec<(ContainerVisual, Visual, Instant)>,
     content: SpriteVisual,
     /// The glass highlight under the hovered taskbar icon.
     hl: SpriteVisual,
@@ -303,15 +302,7 @@ impl IslandVisual {
         hl_geo.StartAnimation(&HSTRING::from("Size"), &follow)?;
         hl_layer.Children()?.InsertAtTop(&hl)?;
 
-        let tile_hl = c.CreateShapeVisual()?;
-        tile_hl.SetSize(Vector2 { x: 2400.0, y: 1600.0 })?;
-        tile_hl.SetBorderMode(CompositionBorderMode::Soft)?;
-        tile_hl.SetOpacity(0.0)?;
-        let tile_hl_geo = c.CreateRoundedRectangleGeometry()?;
-        let tile_hl_shape = c.CreateSpriteShapeWithGeometry(&tile_hl_geo)?;
-        tile_hl_shape.SetStrokeThickness(1.0)?;
-        tile_hl.Shapes()?.Append(&tile_hl_shape)?;
-
+        let tile_hl_layer = c.CreateContainerVisual()?;
         let bloom_layer = c.CreateContainerVisual()?;
 
         let kids = island.Children()?;
@@ -321,9 +312,11 @@ impl IslandVisual {
 
         let pkids = panel_stage.Children()?;
         pkids.InsertAtTop(&hl_layer)?;
-        pkids.InsertAtTop(&tile_hl)?;
-        pkids.InsertAtTop(&bloom_layer)?;
         pkids.InsertAtTop(&content)?;
+        // Overlay tile hover cross-fades and click radial blooms ABOVE `content`
+        // so solid accent tiles (e.g. active Wi-Fi) get crisp hover sheen & blooms.
+        pkids.InsertAtTop(&tile_hl_layer)?;
+        pkids.InsertAtTop(&bloom_layer)?;
         let bars = c.CreateContainerVisual()?;
         bars.SetIsVisible(false)?;
         pkids.InsertAtTop(&bars)?;
@@ -416,12 +409,10 @@ impl IslandVisual {
             stage,
             tabs_layer,
             panel_stage,
-            tile_hl,
-            tile_hl_geo,
-            tile_hl_shape,
-            tile_hl_rect: None,
+            tile_hl_layer,
+            tile_hl_active: None,
             bloom_layer,
-            blooms: Vec::new(),
+            ephemeral: Vec::new(),
             content,
             hl,
             hl_geo,
@@ -547,76 +538,93 @@ impl IslandVisual {
         mfade(&pv, Some(0.30), 1.0, Duration::from_millis((130.0 * self.pace) as u64), Duration::ZERO)
     }
 
-    /// Gliding glass highlight with 1px specular border for tiles/buttons/rows inside panels.
-    pub fn set_tile_hover(&mut self, r: Option<crate::layout::RectF>, radius: f32, fill: Rgba, rim: Rgba, animate: bool) -> Result<()> {
-        use crate::taskbar::motion::{Spring, fade as mfade, go, put};
-        let c = &self.dev_compositor;
-        let tv: Visual = self.tile_hl.cast()?;
-        let Some(r) = r else {
-            if self.tile_hl_rect.take().is_some() {
-                let ms = if animate { (110.0 * self.pace) as u64 } else { 1 };
-                mfade(&tv, None, 0.0, Duration::from_millis(ms), Duration::ZERO)?;
+    /// Independent in-place cross-fading glass highlight with 1px specular border
+    /// for tiles/buttons/rows inside panels. Leaving a tile fades its highlight out
+    /// in place while entering the next fades a fresh highlight in on the new tile,
+    /// so the mask never drifts or chases the mouse pointer. Returns `true` if GC
+    /// should be scheduled.
+    pub fn set_tile_hover(&mut self, r: Option<crate::layout::RectF>, radius: f32, fill: Rgba, rim: Rgba, animate: bool) -> Result<bool> {
+        use crate::taskbar::motion::fade as mfade;
+        self.sweep_blooms();
+        if let (Some(new_r), Some((_, _, cur_r, cur_rad))) = (r, &self.tile_hl_active) {
+            let same = (new_r.x - cur_r.x).abs() < 0.25
+                && (new_r.y - cur_r.y).abs() < 0.25
+                && (new_r.w - cur_r.w).abs() < 0.25
+                && (new_r.h - cur_r.h).abs() < 0.25
+                && (radius - cur_rad).abs() < 0.25;
+            if same {
+                return Ok(!self.ephemeral.is_empty());
             }
-            return Ok(());
-        };
-        self.tile_hl_shape.SetFillBrush(&c.CreateColorBrushWithColor(color(fill))?)?;
-        self.tile_hl_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(color(rim))?)?;
-        let prev = self.tile_hl_rect.replace((r, radius));
-        let near = prev.is_some_and(|(a, _)| {
-            let (ax, ay) = (a.x + a.w / 2.0, a.y + a.h / 2.0);
-            let (bx, by) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            let dist = (ax - bx).hypot(ay - by);
-            dist < r.w.max(r.h).max(a.w.max(a.h)) * 2.35
-        });
-        let a = crate::layout::RectF { x: r.x + 0.5, y: r.y + 0.5, w: (r.w - 1.0).max(1.0), h: (r.h - 1.0).max(1.0) };
-        let q = (radius - 0.5).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
-        let obj: CompositionObject = self.tile_hl_geo.cast()?;
-        if animate && near {
-            let sp = Some(Spring::new(24.0 / self.pace, 0.84));
-            go(&obj, "Offset.X", None, a.x, sp, Duration::ZERO)?;
-            go(&obj, "Offset.Y", None, a.y, sp, Duration::ZERO)?;
-            go(&obj, "Size.X", None, a.w, sp, Duration::ZERO)?;
-            go(&obj, "Size.Y", None, a.h, sp, Duration::ZERO)?;
-            go(&obj, "CornerRadius.X", None, q, sp, Duration::ZERO)?;
-            go(&obj, "CornerRadius.Y", None, q, sp, Duration::ZERO)?;
-        } else {
-            self.tile_hl_geo.SetOffset(Vector2 { x: a.x, y: a.y })?;
-            self.tile_hl_geo.SetSize(Vector2 { x: a.w, y: a.h })?;
-            self.tile_hl_geo.SetCornerRadius(Vector2 { x: q, y: q })?;
-            put(&obj, "Offset.X", a.x)?;
-            put(&obj, "Offset.Y", a.y)?;
-            put(&obj, "Size.X", a.w)?;
-            put(&obj, "Size.Y", a.h)?;
-            put(&obj, "CornerRadius.X", q)?;
-            put(&obj, "CornerRadius.Y", q)?;
         }
-        if prev.is_none() {
-            let ms = if animate { (90.0 * self.pace) as u64 } else { 1 };
-            mfade(&tv, None, 1.0, Duration::from_millis(ms), Duration::ZERO)?;
+        if r.is_none() && self.tile_hl_active.is_none() {
+            return Ok(!self.ephemeral.is_empty());
         }
-        Ok(())
+
+        // Fade the previous tile's highlight out strictly in place.
+        if let Some((old_sv, _, _, _)) = self.tile_hl_active.take() {
+            if animate {
+                let dur = Duration::from_millis((110.0 * self.pace) as u64);
+                let ov: Visual = old_sv.cast()?;
+                mfade(&ov, None, 0.0, dur, Duration::ZERO)?;
+                self.ephemeral.push((self.tile_hl_layer.clone(), ov, Instant::now() + dur + Duration::from_millis(40)));
+            } else {
+                let _ = self.tile_hl_layer.Children().and_then(|k| k.Remove(&old_sv));
+            }
+        }
+
+        if let Some(r) = r {
+            let c = &self.dev_compositor;
+            let sv = c.CreateShapeVisual()?;
+            sv.SetOffset(Vector3 { x: r.x, y: r.y, z: 0.0 })?;
+            sv.SetSize(Vector2 { x: r.w, y: r.h })?;
+            sv.SetBorderMode(CompositionBorderMode::Soft)?;
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            let w = (r.w - 1.0).max(1.0);
+            let h = (r.h - 1.0).max(1.0);
+            let q = (radius - 0.5).max(0.0).min(w / 2.0).min(h / 2.0);
+            geo.SetOffset(Vector2 { x: 0.5, y: 0.5 })?;
+            geo.SetSize(Vector2 { x: w, y: h })?;
+            geo.SetCornerRadius(Vector2 { x: q, y: q })?;
+            let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetStrokeThickness(1.0)?;
+            shape.SetFillBrush(&c.CreateColorBrushWithColor(color(fill))?)?;
+            shape.SetStrokeBrush(&c.CreateColorBrushWithColor(color(rim))?)?;
+            sv.Shapes()?.Append(&shape)?;
+            self.tile_hl_layer.Children()?.InsertAtTop(&sv)?;
+            let v: Visual = sv.cast()?;
+            if animate {
+                sv.SetOpacity(0.0)?;
+                mfade(&v, Some(0.0), 1.0, Duration::from_millis((85.0 * self.pace) as u64), Duration::ZERO)?;
+            } else {
+                sv.SetOpacity(1.0)?;
+            }
+            self.tile_hl_active = Some((sv, geo, r, radius));
+        }
+
+        Ok(!self.ephemeral.is_empty())
     }
 
     /// Tactile squeeze on the hovered tile/button highlight (`inset_px > 0` pressed, `0` released).
     pub fn squeeze_tile_hover(&self, inset_px: f32, animate: bool) -> Result<()> {
         use crate::taskbar::motion::{Spring, go};
-        let Some((r, radius)) = self.tile_hl_rect else { return Ok(()) };
+        let Some((_, geo, r, radius)) = &self.tile_hl_active else { return Ok(()) };
         if !animate {
             return Ok(());
         }
         let d = 0.5 + inset_px;
-        let a = crate::layout::RectF { x: r.x + d, y: r.y + d, w: (r.w - 2.0 * d).max(1.0), h: (r.h - 2.0 * d).max(1.0) };
-        let q = (radius - d).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        let w = (r.w - 2.0 * d).max(1.0);
+        let h = (r.h - 2.0 * d).max(1.0);
+        let q = (*radius - d).max(0.0).min(w / 2.0).min(h / 2.0);
         let sp = if inset_px > 0.0 {
             Some(Spring::new(32.0 / self.pace, 1.0))
         } else {
             Some(Spring::new(25.0 / self.pace, 0.52))
         };
-        let obj: CompositionObject = self.tile_hl_geo.cast()?;
-        go(&obj, "Offset.X", None, a.x, sp, Duration::ZERO)?;
-        go(&obj, "Offset.Y", None, a.y, sp, Duration::ZERO)?;
-        go(&obj, "Size.X", None, a.w, sp, Duration::ZERO)?;
-        go(&obj, "Size.Y", None, a.h, sp, Duration::ZERO)?;
+        let obj: CompositionObject = geo.cast()?;
+        go(&obj, "Offset.X", None, d, sp, Duration::ZERO)?;
+        go(&obj, "Offset.Y", None, d, sp, Duration::ZERO)?;
+        go(&obj, "Size.X", None, w, sp, Duration::ZERO)?;
+        go(&obj, "Size.Y", None, h, sp, Duration::ZERO)?;
         go(&obj, "CornerRadius.X", None, q, sp, Duration::ZERO)?;
         go(&obj, "CornerRadius.Y", None, q, sp, Duration::ZERO)
     }
@@ -632,7 +640,7 @@ impl IslandVisual {
             && self.bloom_layer.Children().and_then(|k| k.InsertAtTop(&spot)).is_ok()
             && let Ok(vis) = spot.cast::<Visual>()
         {
-            self.blooms.push((vis, Instant::now() + dur + Duration::from_millis(40)));
+            self.ephemeral.push((self.bloom_layer.clone(), vis, Instant::now() + dur + Duration::from_millis(40)));
             return true;
         }
         false
@@ -640,15 +648,15 @@ impl IslandVisual {
 
     pub fn sweep_blooms(&mut self) -> bool {
         let now = Instant::now();
-        self.blooms.retain(|(v, until)| {
+        self.ephemeral.retain(|(parent, v, until)| {
             if now >= *until {
-                let _ = self.bloom_layer.Children().and_then(|c| c.Remove(v));
+                let _ = parent.Children().and_then(|c| c.Remove(v));
                 false
             } else {
                 true
             }
         });
-        !self.blooms.is_empty()
+        !self.ephemeral.is_empty()
     }
 
     /// Makes its animations take `pace` times as long (1 is the usual).
@@ -704,16 +712,18 @@ impl IslandVisual {
             }
             Backdrop::Glass => {
                 let back: CompositionBrush = super::acrylic::create_backdrop(c, is_light)?;
-                // Vertical gradient tint: slightly lighter top -> deeper bottom for glass depth.
+                // Vertical gradient tint scaled proportionally to tint alpha so 0% opacity
+                // yields pure crystal-clear frosted blur with zero color veil.
+                let delta = (f32::from(t.tint.3) * 0.12).min(12.0).round() as u8;
                 let (top_c, bot_c) = if is_light {
                     (
-                        Rgba(t.tint.0.saturating_add(8), t.tint.1.saturating_add(8), t.tint.2.saturating_add(8), t.tint.3.saturating_add(12)),
-                        Rgba(t.tint.0.saturating_sub(8), t.tint.1.saturating_sub(8), t.tint.2.saturating_sub(8), t.tint.3.saturating_sub(10)),
+                        Rgba(t.tint.0.saturating_add(8), t.tint.1.saturating_add(8), t.tint.2.saturating_add(8), t.tint.3.saturating_add(delta)),
+                        Rgba(t.tint.0.saturating_sub(8), t.tint.1.saturating_sub(8), t.tint.2.saturating_sub(8), t.tint.3.saturating_sub(delta)),
                     )
                 } else {
                     (
                         Rgba(t.tint.0.saturating_add(14), t.tint.1.saturating_add(14), t.tint.2.saturating_add(16), t.tint.3),
-                        Rgba(t.tint.0.saturating_sub(6), t.tint.1.saturating_sub(6), t.tint.2.saturating_sub(6), t.tint.3.saturating_add(12)),
+                        Rgba(t.tint.0.saturating_sub(6), t.tint.1.saturating_sub(6), t.tint.2.saturating_sub(6), t.tint.3.saturating_add(delta)),
                     )
                 };
                 let tint_grad = c.CreateLinearGradientBrush()?;

@@ -322,7 +322,6 @@ const DETAIL_ROW_H: f32 = 42.0;
 const HEAD_H: f32 = 30.0;
 const WHEEL_STEP: f32 = 42.0;
 const DANGER: Rgba = Rgba(0xFF, 0x45, 0x3A, 0xFF);
-const ON_ICON: Rgba = Rgba(0x10, 0x10, 0x12, 0xFF);
 const GLYPH_MUTE: char = '\u{E74F}';
 const GLYPH_VOLUME: [char; 4] = ['\u{E992}', '\u{E993}', '\u{E994}', '\u{E995}'];
 const GLYPH_SUN: char = '\u{E706}';
@@ -921,7 +920,7 @@ fn draw_switch(p: &mut Painter, r: RectF, on: bool) {
     let knob_r = r.h / 2.0 - 4.0;
     if on {
         p.round_rect(r, r.h / 2.0, theme.accent);
-        p.circle(r.x + r.w - r.h / 2.0, r.y + r.h / 2.0, knob_r, ON_ICON);
+        p.circle(r.x + r.w - r.h / 2.0, r.y + r.h / 2.0, knob_r, theme.accent.on_color());
     } else {
         p.round_rect(r, r.h / 2.0, fade(theme.text, 0x30));
         p.circle(r.x + r.h / 2.0, r.y + r.h / 2.0, knob_r, theme.text);
@@ -1073,7 +1072,7 @@ fn draw_tile(p: &mut Painter, cell: RectF, t: &TileSpec, hits: &mut Vec<HitRegio
     let theme = p.theme.clone();
     let btn = RectF { h: cell.h - LABEL_H, ..cell };
     let (bg, fg) = match t.state {
-        TileState::On => (theme.accent, ON_ICON),
+        TileState::On => (theme.accent, theme.accent.on_color()),
         TileState::Off => (fade(theme.text, 0x16), theme.text),
         TileState::Missing => (fade(theme.text, 0x08), fade(theme.subtext, 0x70)),
     };

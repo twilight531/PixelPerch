@@ -22,6 +22,14 @@ use crate::window::hotkeys::Hotkey;
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
 impl Rgba {
+    /// Crisp white or dark ink, whichever reads best on top of this background colour.
+    /// Returns pure white on Apple System Blue (`#0A84FF` / `#007AFF`) and dark ink
+    /// only on very bright light fills (e.g. `mono` `#E5E5EA`).
+    pub fn on_color(self) -> Rgba {
+        let lum = 0.299 * f32::from(self.0) + 0.587 * f32::from(self.1) + 0.114 * f32::from(self.2);
+        if lum > 155.0 { Rgba(0x10, 0x10, 0x12, 0xFF) } else { Rgba(0xFF, 0xFF, 0xFF, 0xFF) }
+    }
+
     pub fn parse(s: &str) -> Option<Rgba> {
         let hex = s.strip_prefix('#')?;
         if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -285,8 +293,8 @@ impl Default for Theme {
     }
 }
 
-/// The least of `[island] opacity`: below it words get hard to read.
-pub const OPACITY_MIN: f32 = 20.0;
+/// Minimum `[island] opacity` (0% = pure crystal frosted glass, 100% = solid).
+pub const OPACITY_MIN: f32 = 0.0;
 
 impl Theme {
     /// How solid it is, in percent.
@@ -1102,8 +1110,8 @@ mod tests {
         assert!(c.themes.values().all(|t| t.opacity() == 60.0 && t.chosen));
         // All of it: one plain colour, with nothing to blur behind it.
         assert_eq!(parse("[island]\nopacity = 100").unwrap().active_theme().backdrop, Backdrop::Solid);
-        // Never so little that the words can't be read.
-        assert_eq!(parse("[island]\nopacity = 0").unwrap().active_theme().opacity(), OPACITY_MIN);
+        // 0% opacity yields pure crystal glass with zero tint alpha.
+        assert_eq!(parse("[island]\nopacity = 0").unwrap().active_theme().opacity(), 0.0);
     }
 
     #[test]

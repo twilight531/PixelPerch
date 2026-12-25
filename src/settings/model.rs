@@ -259,7 +259,7 @@ pub fn pages() -> Vec<Page> {
                 row(
                     k!("Opacity"),
                     k!("Lower shows more of what is behind the island and the dock"),
-                    slider("island", "opacity", crate::config::OPACITY_MIN, 100.0, 5.0, "%", |c| c.active_theme().opacity()),
+                    slider("island", "opacity", crate::config::OPACITY_MIN, 100.0, 1.0, "%", |c| c.active_theme().opacity()),
                 ),
                 row(k!("Solid when closed"), k!("Windows behind don't show through; music colours still do"), toggle("island", "solid", |c| c.island.solid)),
                 row(

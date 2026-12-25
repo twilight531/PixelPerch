@@ -1331,8 +1331,13 @@ impl App {
             }
         });
         self.island_tabs.set_hover(tab_hit, s, anim);
-        if tab_hit.is_some() {
-            let _ = self.visual.set_tile_hover(None, 0.0, crate::config::Rgba(0, 0, 0, 0), crate::config::Rgba(0, 0, 0, 0), anim);
+        if let Some(tab_id) = tab_hit {
+            let _ = tab_id;
+            if let Ok(true) = self.visual.set_tile_hover(None, 0.0, crate::config::Rgba(0, 0, 0, 0), crate::config::Rgba(0, 0, 0, 0), anim) {
+                unsafe {
+                    SetTimer(Some(self.hwnd()), TIMER_BLOOM_GC, BLOOM_GC_MS, None);
+                }
+            }
             return;
         }
 
@@ -1342,14 +1347,18 @@ impl App {
         let theme = self.cfg.current.active_theme();
         let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
         let (fill, rim) = if is_light {
-            (crate::config::Rgba(0x00, 0x00, 0x00, 0x10), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x80))
+            (crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x1E), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x70))
         } else {
-            (crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x16), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x28))
+            (crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x14), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x26))
         };
         let lit = self.hover.lit().map(|(r, radius)| (RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }, radius * s));
         let (r, radius) = lit.unzip();
-        if let Err(e) = self.visual.set_tile_hover(r, radius.unwrap_or(0.0), fill, rim, anim) {
-            log::debug(&format!("hover failed: {e}"));
+        match self.visual.set_tile_hover(r, radius.unwrap_or(0.0), fill, rim, anim) {
+            Ok(true) => unsafe {
+                SetTimer(Some(self.hwnd()), TIMER_BLOOM_GC, BLOOM_GC_MS, None);
+            },
+            Ok(false) => {}
+            Err(e) => log::debug(&format!("hover failed: {e}")),
         }
     }
 

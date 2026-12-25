@@ -32,7 +32,7 @@ const SIDE: f32 = 44.0;
 
 const UPDATE_W: f32 = 64.0;
 const ARROW_W: f32 = 24.0;
-const INK: Rgba = Rgba(0x10, 0x10, 0x12, 0xFF);
+
 
 /// Where `tabs` tabs go: the first one's left edge, and how far it is from
 /// one to the next. Many move closer together.
@@ -53,13 +53,14 @@ fn update_place(full: RectF, tabs: usize, word_w: f32) -> RectF {
 
 /// A new version can be put in place.
 pub fn draw_update(p: &mut Painter, full: RectF, tabs: usize, hits: &mut Vec<HitRegion>) {
-    let st = TextStyle { size: 11.5, weight: 700, color: INK, align: Align::Center, ..TextStyle::default() };
+    let ink = p.theme.accent.on_color();
+    let st = TextStyle { size: 11.5, weight: 700, color: ink, align: Align::Center, ..TextStyle::default() };
     let word = tr("Update");
     let r = update_place(full, tabs, p.text_width(word, &st).ceil() + 20.0);
     let accent = p.theme.accent;
     p.round_rect(r, r.h / 2.0, accent);
     if r.w < UPDATE_W {
-        p.icon('\u{E896}', r, 11.0, INK);
+        p.icon('\u{E896}', r, 11.0, ink);
     } else {
         p.text(word, r, &st);
     }
