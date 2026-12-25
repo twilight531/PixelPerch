@@ -149,24 +149,8 @@ struct NewFont {
 // SAFETY: the name is a static string.
 unsafe impl Sync for NewFont {}
 
-static PUHUITI_FONT: NewFont = NewFont { name: w!("Alibaba PuHuiTi 3.0"), here: OnceLock::new() };
-static SARASA_FONT: NewFont = NewFont { name: w!("Sarasa UI SC"), here: OnceLock::new() };
 static TEXT_FONT: NewFont = NewFont { name: w!("Segoe UI Variable Text"), here: OnceLock::new() };
 static ICON_FONT: NewFont = NewFont { name: w!("Segoe Fluent Icons"), here: OnceLock::new() };
-
-/// Plan A weight tuning for Alibaba PuHuiTi 3.0 on frosted glass:
-/// - Auxiliary / small text (`size <= 12.0`, 400) -> 400 (55 Regular)
-/// - Body / menu / labels (`size > 12.0`, 400) -> 500 (65 Medium)
-/// - Titles / clock / active items (600) -> 600 (75 SemiBold)
-/// - Tiny bold badges (`size < 14.0`, 700+) -> 600 (75 SemiBold)
-/// - Large bold numbers (`size >= 14.0`, 700+) -> 700 (85 Bold)
-fn puhuiti_weight(size: f32, weight: u16) -> u16 {
-    match weight {
-        0..=450 => if size > 12.0 { 500 } else { 400 },
-        451..=650 => 600,
-        _ => if size < 14.0 { 600 } else { 700 },
-    }
-}
 
 fn has_font(dwrite: &IDWriteFactory, name: PCWSTR) -> bool {
     let (mut all, mut index, mut there) = (None, 0, windows::core::BOOL(0));
@@ -222,15 +206,11 @@ impl Painter<'_> {
     /// the same side of `r`, so layouts made for English stay as they are.
     fn format(&self, size: f32, weight: u16, fam: Family, align: Align, single: bool, rtl: bool) -> Option<IDWriteTextFormat> {
         let lang = crate::i18n::current();
-        let use_puhuiti = fam == Family::Text && *PUHUITI_FONT.here.get_or_init(|| has_font(self.dwrite, PUHUITI_FONT.name));
-        let weight = if use_puhuiti { puhuiti_weight(size, weight) } else { weight };
         let key = ((size * 10.0) as u32, weight, fam, align, single, lang, rtl);
         if let Some(f) = self.cache.formats.borrow().get(&key) {
             return Some(f.clone());
         }
         let family = match fam {
-            Family::Text if use_puhuiti => PUHUITI_FONT.name,
-            Family::Text if *SARASA_FONT.here.get_or_init(|| has_font(self.dwrite, SARASA_FONT.name)) => SARASA_FONT.name,
             Family::Text if self.has(&TEXT_FONT) => TEXT_FONT.name,
             Family::Text => w!("Segoe UI"),
             Family::Icon if self.has(&ICON_FONT) => ICON_FONT.name,

@@ -743,15 +743,11 @@ impl Host {
     }
 
     fn add_bars(&mut self, mons: Vec<MonitorInfo>) {
-        let is_light = (u16::from(self.theme.tint.0) + u16::from(self.theme.tint.1) + u16::from(self.theme.tint.2)) > 384;
         for m in mons {
             match Bar::new(&self.dev, &m, &self.cfg, self.side) {
                 Ok(mut b) => {
                     if let Err(e) = b.visual.set_theme(&self.theme) {
                         log::debug(&format!("taskbar theme failed: {e}"));
-                    }
-                    if b.shadow_pad_px() > 0 {
-                        let _ = b.visual.enable_shadow(&self.dev, b.monitor.scale, is_light);
                     }
                     self.bars.push(b);
                 }
@@ -862,13 +858,9 @@ impl Host {
 
     fn set_theme(&mut self, t: &Theme) {
         self.theme = t.clone();
-        let is_light = (u16::from(t.tint.0) + u16::from(t.tint.1) + u16::from(t.tint.2)) > 384;
         for b in &mut self.bars {
             if let Err(e) = b.visual.set_theme(t) {
                 log::debug(&format!("taskbar theme failed: {e}"));
-            }
-            if b.shadow_pad_px() > 0 {
-                let _ = b.visual.enable_shadow(&self.dev, b.monitor.scale, is_light);
             }
         }
     }
@@ -1430,13 +1422,6 @@ impl Host {
             return self.on_peek(msg, lp);
         }
         let i = self.bar_index(hwnd)?;
-        if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST {
-            let (sx, sy) = point(lp);
-            if self.bars[i].is_shadow_margin(sx, sy) {
-                return Some(LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize));
-            }
-            return None;
-        }
         if msg != 0 && msg == SHELL_MSG.get() {
             if wp.0 as u32 == HSHELL_GETMINRECT {
                 return Some(self.min_rect(lp.0));
