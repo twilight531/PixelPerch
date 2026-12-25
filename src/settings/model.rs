@@ -261,6 +261,11 @@ pub fn pages() -> Vec<Page> {
                     k!("Lower shows more of what is behind the island and the dock"),
                     slider("island", "opacity", crate::config::OPACITY_MIN, 100.0, 1.0, "%", |c| c.active_theme().opacity()),
                 ),
+                row(
+                    k!("Adaptive backdrop ink"),
+                    k!("Automatically adapts text, icons and glass rim to the brightness behind the island and dock"),
+                    toggle("island", "adaptive", |c| c.island.adaptive),
+                ),
                 row(k!("Solid when closed"), k!("Windows behind don't show through; music colours still do"), toggle("island", "solid", |c| c.island.solid)),
                 row(
                     k!("Shape"),

@@ -11,6 +11,7 @@ About this PC
 Accent colour
 Accessibility
 Activation
+Adaptive backdrop ink
 Add a reminder, e.g. Meeting 15:30
 Add a task, e.g. Pay rent friday
 Add a time, like 6pm or tomorrow
@@ -38,6 +39,7 @@ Assistants
 Auto
 Auto-hide
 Automatic
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock
 Background
 Backup
 Battery opens

@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	現在の設定、メ�
 The backup couldn't be saved.	バックアップを保存できませんでした。
 This is no PixelPerch backup, or it is damaged.	PixelPerch のバックアップではないか、壊れています。
 The backup couldn't be restored. Nothing was changed.	バックアップを復元できませんでした。何も変更されていません。
+Adaptive backdrop ink	背景適応インク
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	アイランドとドックの背後の明るさに応じて、文字・アイコン・ガラス縁を自動調整します

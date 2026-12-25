@@ -17,6 +17,7 @@ About this PC	系统信息
 Accent colour	主题色
 Accessibility	辅助功能
 Activation	激活
+Adaptive backdrop ink	自适应背景字色
 Add a time, like 6pm or tomorrow	请加上时间，例如 6pm 或 tomorrow
 Airplane mode	飞行模式
 All	全部
@@ -36,6 +37,7 @@ Apps, Windows settings and your files, by name	按名称查找应用、Windows �
 Area	区域
 Auto	自动
 Auto-hide	自动隐藏
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	根据灵动岛与任务栏背后的真实亮度自动切换字色、图标与描边
 Background	背景
 Battery opens	单击电池时打开
 Behaviour	行为

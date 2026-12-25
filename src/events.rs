@@ -118,6 +118,8 @@ pub enum AppEvent {
     Update(crate::update::Status),
     /// Notifications were set up from their tab, or not.
     Identity(crate::setup::identity::Outcome),
+    /// Resolved adaptive backdrop polarity & mid-gray veil for one glass surface.
+    BackdropTone { id: crate::render::adaptive::SurfaceId, tone: crate::render::adaptive::SurfaceTone },
     /// An app added, changed or removed a tray icon.
     TrayChanged,
     /// Disk usage read asynchronously for the Widgets panel.

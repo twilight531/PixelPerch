@@ -202,6 +202,9 @@ pub struct IslandCfg {
     /// How solid the island and the dock are, in percent, whatever the theme
     /// says (#150). Not there: as the theme has it.
     pub opacity: Option<f32>,
+    /// Automatically adapt text, monochrome icons, glass rim, and mid-gray
+    /// safety veil to the true brightness behind the island, dock, and flyouts.
+    pub adaptive: bool,
     /// The closed island stays a thin line while music plays too.
     pub music_line: bool,
     /// While music plays, the closed island is wider and shows the song's
@@ -250,6 +253,7 @@ impl Default for IslandCfg {
             slim_h: 4.0,
             solid: false,
             opacity: None,
+            adaptive: true,
             music_line: false,
             music_title: false,
             reserve: false,
@@ -297,6 +301,12 @@ impl Default for Theme {
 pub const OPACITY_MIN: f32 = 0.0;
 
 impl Theme {
+    /// Whether this theme renders dark ink over a light background surface.
+    /// Derived from `text` luminance so it stays accurate even at `0%` tint opacity.
+    pub fn is_light_surface(&self) -> bool {
+        (0.2126 * f32::from(self.text.0) + 0.7152 * f32::from(self.text.1) + 0.0722 * f32::from(self.text.2)) < 128.0
+    }
+
     /// How solid it is, in percent.
     pub fn opacity(&self) -> f32 {
         (f32::from(self.tint.3) / 2.55).round()

@@ -369,6 +369,8 @@ pub(super) struct OpenFlyout {
     /// The bar it hangs from, and its anchor (screen px).
     pub bar: usize,
     pub anchor: RectI,
+    /// Resolved adaptive theme for this flyout.
+    pub theme: crate::config::Theme,
     /// A windows flyout's windows, one per row.
     pub rows: Vec<isize>,
     /// A menu's lines.
@@ -383,8 +385,8 @@ pub(super) struct OpenFlyout {
 
 impl OpenFlyout {
     /// The "^" flyout with `tray`'s icons.
-    pub fn tray(flyout: Flyout, bar: usize, anchor: RectI, tray: Vec<Icon>) -> OpenFlyout {
-        OpenFlyout { flyout, bar, anchor, rows: Vec::new(), items: Vec::new(), menu_width: flyout::MENU_W, hover: None, tracking: false, tray }
+    pub fn tray(flyout: Flyout, bar: usize, anchor: RectI, theme: crate::config::Theme, tray: Vec<Icon>) -> OpenFlyout {
+        OpenFlyout { flyout, bar, anchor, theme, rows: Vec::new(), items: Vec::new(), menu_width: flyout::MENU_W, hover: None, tracking: false, tray }
     }
 
     fn is_menu(&self) -> bool {
@@ -738,12 +740,15 @@ impl Host {
         let kinds: Vec<MenuRowKind> = items.iter().map(|it| it.kind).collect();
         let (_, size) = flyout::menu_layout(&kinds, flyout::MENU_W);
         let kind = FlyoutKind::Menu(MenuOf::TaskApp(group.key));
-        match Flyout::open(&self.dev, &self.theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
+        let rect = Flyout::target_rect(&kind, anchor, &self.bars[i].monitor, self.side, size);
+        let theme = self.popup_theme(i, rect);
+        match Flyout::open(&self.dev, &theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
             Ok(f) => {
                 let open = OpenFlyout {
                     flyout: f,
                     bar: i,
                     anchor,
+                    theme,
                     rows: Vec::new(),
                     items,
                     menu_width: flyout::MENU_W,
@@ -953,9 +958,11 @@ impl Host {
         }
         let kinds: Vec<MenuRowKind> = items.iter().map(|it| it.kind).collect();
         let (_, size) = flyout::menu_layout(&kinds, width);
-        match Flyout::open(&self.dev, &self.theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
+        let rect = Flyout::target_rect(&kind, anchor, &self.bars[i].monitor, self.side, size);
+        let theme = self.popup_theme(i, rect);
+        match Flyout::open(&self.dev, &theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
             Ok(f) => {
-                let open = OpenFlyout { flyout: f, bar: i, anchor, rows: Vec::new(), items, menu_width: width, hover: None, tracking: false, tray: Vec::new() };
+                let open = OpenFlyout { flyout: f, bar: i, anchor, theme, rows: Vec::new(), items, menu_width: width, hover: None, tracking: false, tray: Vec::new() };
                 self.draw_menu(&open);
                 open.flyout.show();
                 self.replace_flyout(open);
@@ -967,7 +974,7 @@ impl Host {
     fn draw_menu(&self, f: &OpenFlyout) {
         let kinds: Vec<MenuRowKind> = f.items.iter().map(|it| it.kind).collect();
         let (rows, _) = flyout::menu_layout(&kinds, f.menu_width);
-        let theme = &self.theme;
+        let theme = &f.theme;
         let res = f.flyout.draw(&self.dev, &self.text, theme, |p| {
             for (r, it) in rows.iter().zip(&f.items) {
                 match it.kind {
@@ -1149,9 +1156,11 @@ impl Host {
         }
         let size = (flyout::LIST_W, flyout::list_height(rows.len()));
         let kind = FlyoutKind::Windows(key.to_string());
-        match Flyout::open(&self.dev, &self.theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
+        let rect = Flyout::target_rect(&kind, anchor, &self.bars[i].monitor, self.side, size);
+        let theme = self.popup_theme(i, rect);
+        match Flyout::open(&self.dev, &theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
             Ok(f) => {
-                let open = OpenFlyout { flyout: f, bar: i, anchor, rows, items: Vec::new(), menu_width: flyout::MENU_W, hover: None, tracking: false, tray: Vec::new() };
+                let open = OpenFlyout { flyout: f, bar: i, anchor, theme, rows, items: Vec::new(), menu_width: flyout::MENU_W, hover: None, tracking: false, tray: Vec::new() };
                 self.draw_windows_flyout(&open);
                 open.flyout.show();
                 self.replace_flyout(open);
@@ -1165,7 +1174,7 @@ impl Host {
         let active = self.tasks.active();
         let items: Vec<(String, bool)> =
             f.rows.iter().map(|h| (self.tasks.window(*h).map(|w| w.title.clone()).unwrap_or_default(), Some(*h) == active)).collect();
-        let theme = &self.theme;
+        let theme = &f.theme;
         let res = f.flyout.draw(&self.dev, &self.text, theme, |p| {
             for (r, (title, front)) in rows.iter().zip(&items) {
                 let st = TextStyle {
@@ -1320,7 +1329,7 @@ impl Host {
                 }
                 if hit != f.hover {
                     f.hover = hit;
-                    f.flyout.show_hover(found.map(|(_, r)| r), &self.theme);
+                    f.flyout.show_hover(found.map(|(_, r)| r), &f.theme);
                     if overflow {
                         self.tip.hide();
                         if hit.is_some() {
@@ -1338,7 +1347,7 @@ impl Host {
                 let f = self.flyout.as_mut()?;
                 f.tracking = false;
                 if f.hover.take().is_some() {
-                    f.flyout.show_hover(None, &self.theme);
+                    f.flyout.show_hover(None, &f.theme);
                 }
             }
             WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP if self.flyout.as_ref().is_some_and(OpenFlyout::is_overflow) => {
@@ -1437,14 +1446,14 @@ impl Host {
                 }
                 if hit != s.hover {
                     s.hover = hit;
-                    s.flyout.show_hover(found.map(|(_, r)| r), &self.theme);
+                    s.flyout.show_hover(found.map(|(_, r)| r), &s.theme);
                 }
             }
             WM_MOUSELEAVE => {
                 let s = self.submenu.as_mut()?;
                 s.tracking = false;
                 if s.hover.take().is_some() {
-                    s.flyout.show_hover(None, &self.theme);
+                    s.flyout.show_hover(None, &s.theme);
                 }
             }
             WM_LBUTTONUP => {

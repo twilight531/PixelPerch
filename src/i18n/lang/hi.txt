@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	यह आपकी स
 The backup couldn't be saved.	बैकअप सहेजा नहीं जा सका।
 This is no PixelPerch backup, or it is damaged.	यह PixelPerch का बैकअप नहीं है, या यह खराब है।
 The backup couldn't be restored. Nothing was changed.	बैकअप पुनर्स्थापित नहीं हो सका। कुछ भी नहीं बदला गया।
+Adaptive backdrop ink	अनुकूली पृष्ठभूमि रंग
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	द्वीप और डॉक के पीछे की चमक के अनुसार टेक्स्ट, आइकन और ग्लास बॉर्डर को स्वतः समायोजित करता है

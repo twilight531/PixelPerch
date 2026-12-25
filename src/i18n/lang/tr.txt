@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	Ayarlarınızın, notla
 The backup couldn't be saved.	Yedek kaydedilemedi.
 This is no PixelPerch backup, or it is damaged.	Bu bir PixelPerch yedeği değil ya da bozuk.
 The backup couldn't be restored. Nothing was changed.	Yedek geri yüklenemedi. Hiçbir şey değiştirilmedi.
+Adaptive backdrop ink	Arka plana uyumlu mürekkep
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	Ada ve rıhtımın arkasındaki parlaklığa göre metin, simge ve cam kenarlığını otomatik olarak uyarlar

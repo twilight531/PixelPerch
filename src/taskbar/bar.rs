@@ -429,6 +429,8 @@ pub struct Bar {
     clipped: Option<RectI>,
     /// Whether it makes way for windows (see `hide`).
     pub hiding: Hiding,
+    /// Latest adaptive backdrop tone for this monitor's dock.
+    pub tone: Option<crate::render::adaptive::SurfaceTone>,
     /// Sliding into its edge; the window becomes a strip when it ends.
     tucking: bool,
     /// The pointer is pushing against its edge; `TIMER_EDGE` runs.
@@ -664,6 +666,7 @@ impl Bar {
             shrinking: false,
             clipped: None,
             hiding: Hiding::default(),
+            tone: None,
             tucking: false,
             edge_touched: false,
             side,

@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	지금의 설정, 메�
 The backup couldn't be saved.	백업을 저장하지 못했습니다.
 This is no PixelPerch backup, or it is damaged.	PixelPerch 백업이 아니거나 손상된 파일입니다.
 The backup couldn't be restored. Nothing was changed.	백업을 복원하지 못했습니다. 바뀐 것은 없습니다.
+Adaptive backdrop ink	배경 적응형 잉크
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	아일랜드와 독 뒤의 밝기에 맞춰 텍스트, 아이콘, 유리 테두리를 자동으로 조정합니다

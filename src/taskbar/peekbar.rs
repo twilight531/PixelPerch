@@ -85,8 +85,10 @@ impl Host {
             return false;
         }
         self.tip.hide();
+        let rect = Peek::target_rect(windows.len(), anchor, &mon, self.side);
+        let theme = self.popup_theme(i, rect);
         let of = PeekOf { key: &key, bar: i, anchor, monitor: &mon, side: self.side, windows };
-        match Peek::open(&self.dev, &self.theme, of) {
+        match Peek::open(&self.dev, &theme, of) {
             Ok(p) => {
                 self.draw_peek(&p);
                 p.show();
@@ -107,7 +109,7 @@ impl Host {
         let active = self.tasks.active();
         let titles: Vec<(String, bool)> =
             p.windows.iter().map(|h| (self.tasks.window(*h).map(|w| w.title.clone()).unwrap_or_default(), Some(*h) == active)).collect();
-        p.draw(&self.dev, &self.text, &self.theme, &titles);
+        p.draw(&self.dev, &self.text, &p.theme, &titles);
     }
 
     pub(super) fn close_peek(&mut self) {
@@ -116,7 +118,8 @@ impl Host {
         let left = self.bars.get(p.bar).is_some_and(|b| !pointer_in(b.rect));
         if left && self.hover.is_none() {
             self.move_lens(p.bar, None);
-            self.bars[p.bar].show_hover(None, &self.theme);
+            let t = self.bar_theme(p.bar);
+            self.bars[p.bar].show_hover(None, &t);
         }
     }
 

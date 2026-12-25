@@ -149,7 +149,8 @@ impl Host {
             // Only the speed's text: no layout, no hover change.
             for i in 0..self.bars.len() {
                 if self.bars[i].hiding.place() == Place::Out {
-                    self.bars[i].set_net_rates(&self.dev, &self.text, &self.theme, rates);
+                    let t = self.bar_theme(i);
+                    self.bars[i].set_net_rates(&self.dev, &self.text, &t, rates);
                 }
             }
         }
@@ -199,7 +200,8 @@ impl Host {
         let text = self.speed_tip(Some(rates.unwrap_or_default()));
         let Some(anchor) = self.bars[i].part_on_screen(BarHit::Net) else { return };
         let mon = self.bars[i].monitor.clone();
-        self.tip.update(&self.dev, &self.text, &self.theme, &text, anchor, &mon, self.side);
+        let t = self.bar_theme(i);
+        self.tip.update(&self.dev, &self.text, &t, &text, anchor, &mon, self.side);
     }
 
     /// The network's name, and its speed each way when given.

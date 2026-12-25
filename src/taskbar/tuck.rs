@@ -219,6 +219,20 @@ impl Host {
         }
         self.raise_later();
         let done = if next.place() == Place::Out {
+            // Pre-sample the true background before emerging so frame 1 already
+            // carries the exact adaptive ink and rim with zero color flash.
+            if self.adaptive
+                && let Some(dock) = self.bars[i].dock()
+            {
+                let tone = crate::render::adaptive::sample_pre_show(dock, &self.theme, self.bars[i].tone);
+                self.bars[i].tone = Some(tone);
+                crate::render::adaptive::seed_tone(
+                    crate::render::adaptive::SurfaceId::Dock(self.bars[i].monitor.id.clone()),
+                    tone,
+                );
+                let t = self.bar_theme(i);
+                let _ = self.bars[i].visual.set_theme(&t);
+            }
             // Drawn before it slides in: it may be out of date.
             let ready = self.bars[i].open_up();
             self.redraw(i);
@@ -235,6 +249,7 @@ impl Host {
         if let Err(e) = done {
             log::debug(&format!("taskbar hide failed: {e}"));
         }
+        self.sync_dock_sampler();
     }
 
     /// The pointer touched the window of a tucked dock. The time runs from

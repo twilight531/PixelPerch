@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	Thao tác này thay th�
 The backup couldn't be saved.	Không thể lưu bản sao lưu.
 This is no PixelPerch backup, or it is damaged.	Đây không phải bản sao lưu của PixelPerch, hoặc tệp đã hỏng.
 The backup couldn't be restored. Nothing was changed.	Không thể khôi phục bản sao lưu. Chưa có gì thay đổi.
+Adaptive backdrop ink	Mực thích ứng nền
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	Tự động điều chỉnh chữ, biểu tượng và viền kính theo độ sáng phía sau đảo và thanh dock

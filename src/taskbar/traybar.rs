@@ -276,9 +276,11 @@ impl Host {
         self.tip.hide();
         let icons = self.tray_view.more.clone();
         let size = flyout::overflow_size(icons.len());
-        match Flyout::open(&self.dev, &self.theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
+        let rect = Flyout::target_rect(&kind, anchor, &self.bars[i].monitor, self.side, size);
+        let theme = self.popup_theme(i, rect);
+        match Flyout::open(&self.dev, &theme, kind, anchor, &self.bars[i].monitor, self.side, size) {
             Ok(f) => {
-                let open = OpenFlyout::tray(f, i, anchor, icons);
+                let open = OpenFlyout::tray(f, i, anchor, theme, icons);
                 self.draw_overflow(&open);
                 open.flyout.show();
                 self.replace_flyout(open);
@@ -293,7 +295,7 @@ impl Host {
         let scale = f.flyout.scale();
         let pictures: Vec<Option<ID2D1Bitmap1>> = f.tray.iter().map(|ic| self.tray_bitmap(ic, scale)).collect();
         let cells = flyout::overflow_cells(f.tray.len());
-        let res = f.flyout.draw(&self.dev, &self.text, &self.theme, |p| {
+        let res = f.flyout.draw(&self.dev, &self.text, &f.theme, |p| {
             for (c, bmp) in cells.iter().zip(&pictures) {
                 if let Some(bmp) = bmp {
                     p.crisp_image(bmp, centred(*c, TRAY_ICON));
@@ -386,7 +388,8 @@ impl Host {
         let Some(mon) = self.bars.get(bar).map(|b| b.monitor.clone()) else { return };
         self.publish_tray_rects_for(Some(bar));
         post_click(&icon, TrayClick::Hover, cursor());
-        self.tip.show(&self.dev, &self.text, &self.theme, &icon.tip, anchor, &mon, self.side);
+        let t = self.bar_theme(bar);
+        self.tip.show(&self.dev, &self.text, &t, &icon.tip, anchor, &mon, self.side);
     }
 
     /// The volume changed: a tip up over the speaker says the new level at
@@ -400,7 +403,8 @@ impl Host {
         let Some(anchor) = self.bars[i].part_on_screen(BarHit::Sound) else { return };
         let mon = self.bars[i].monitor.clone();
         let words = if volume.is_some() { sound_words(volume) } else { sound_tip() };
-        self.tip.update(&self.dev, &self.text, &self.theme, &words, anchor, &mon, self.side);
+        let t = self.bar_theme(i);
+        self.tip.update(&self.dev, &self.text, &t, &words, anchor, &mon, self.side);
     }
 
     /// The pointer has rested on a part of dock `i`: its tip (and, on a tray
@@ -448,7 +452,8 @@ impl Host {
         };
         let Some(anchor) = self.bars[i].part_on_screen(part) else { return };
         let mon = self.bars[i].monitor.clone();
-        self.tip.show(&self.dev, &self.text, &self.theme, &text, anchor, &mon, self.side);
+        let t = self.bar_theme(i);
+        self.tip.show(&self.dev, &self.text, &t, &text, anchor, &mon, self.side);
     }
 }
 

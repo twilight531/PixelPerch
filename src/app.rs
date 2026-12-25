@@ -158,6 +158,10 @@ pub struct App {
     tinted: Option<crate::config::Rgba>,
     /// Whether the island is solid now (see `solid_closed`).
     solid_now: bool,
+    /// Adaptive backdrop luminance worker guard (runs off the UI thread).
+    _sampler: crate::render::adaptive::SamplerGuard,
+    /// Latest adaptive backdrop tone for the Dynamic Island.
+    island_tone: Option<crate::render::adaptive::SurfaceTone>,
     text: TextCache,
     monitor: MonitorInfo,
     monitor_count: usize,
@@ -525,6 +529,7 @@ impl App {
         let panels = arrange_panels(&panel_ids(&cfg), Vec::new(), &tx);
         config::watch::spawn(config::data_dir(), tx.clone());
         crate::render::lost::tell(hwnd);
+        let sampler = crate::render::adaptive::start(tx.clone(), cfg.active_theme().clone(), cfg.island.adaptive);
         let mut app = App {
             started: std::time::Instant::now(),
             gpu_lost: false,
@@ -536,6 +541,8 @@ impl App {
             visual,
             tinted: None,
             solid_now: false,
+            _sampler: sampler,
+            island_tone: None,
             text: TextCache::default(),
             monitor,
             monitor_count: monitors::enumerate().len(),
@@ -1007,6 +1014,15 @@ impl App {
         }
         let offset = Vector2 { x: (target.left - frame.left) as f32, y: (target.top - frame.top) as f32 };
         let animate = animate && !moved;
+        let appearing = seen && !self.visual.is_seen();
+        if appearing && self.cfg.current.island.adaptive && !self.solid_now {
+            let tone = crate::render::adaptive::sample_pre_show(target, self.cfg.current.active_theme(), self.island_tone);
+            if self.island_tone != Some(tone) {
+                self.island_tone = Some(tone);
+                crate::render::adaptive::seed_tone(crate::render::adaptive::SurfaceId::Island, tone);
+                self.set_island_theme();
+            }
+        }
         self.visual.set_shape(tsize, offset, radius, hang, shoulder, animate)?;
         if animate {
             self.shape_animations += 1;
@@ -1021,6 +1037,7 @@ impl App {
         self.sync_closed_input(!self.shrinking);
         self.keep_room();
         self.update_volume_keys();
+        self.sync_island_sampler();
         Ok(())
     }
 
@@ -1110,7 +1127,11 @@ impl App {
 
     /// Redraws the content surface for the current state.
     fn redraw(&mut self) {
-        let theme = self.cfg.current.active_theme().clone();
+        let live = self.panels.iter().find_map(|p| p.live());
+        let glow = slim_glow(live.as_ref().map(|l| l.color), self.cfg.current.music.tint);
+        // Without a picture there is no colour of its own to take.
+        self.follow_music_colour(live.as_ref().filter(|l| l.art.is_some()).map(|l| l.color));
+        let theme = self.island_theme();
         let (cw, ch) = island_size_dip(&self.cfg.current.island, self.size);
         // Draw inside the body: a hanging notch's shoulders take the outer columns.
         let sh = crate::layout::shoulder_dip(&self.cfg.current.island, self.size);
@@ -1119,10 +1140,6 @@ impl App {
         let active = self.active;
         let order: Vec<PanelId> = self.panels.iter().map(|p| p.id()).collect();
         let popup_kind = self.popups.current(Self::now_ms()).cloned();
-        let live = self.panels.iter().find_map(|p| p.live());
-        let glow = slim_glow(live.as_ref().map(|l| l.color), self.cfg.current.music.tint);
-        // Without a picture there is no colour of its own to take.
-        self.follow_music_colour(live.as_ref().filter(|l| l.art.is_some()).map(|l| l.color));
         let clock_on = self.cfg.current.music.clock;
         let date = self.cfg.current.island.clock_date;
         let clock_scale = self.cfg.current.island.clock_scale();
@@ -1216,6 +1233,7 @@ impl App {
             }
         }
         self.update_tick();
+        self.sync_island_sampler();
     }
 
     /// Moves the scrollbar to the tab's thumb. It shows when the tab has been
@@ -1236,7 +1254,7 @@ impl App {
         self.bar_shown = thumb;
         let s = self.monitor.scale;
         let px = thumb.map(|t| RectF { x: t.x * s, y: t.y * s, w: t.w * s, h: t.h * s });
-        let text = self.cfg.current.active_theme().text;
+        let text = self.island_theme().text;
         let col = crate::config::Rgba(text.0, text.1, text.2, 0x8C);
         if let Err(e) = self.visual.set_scrollbar(px, crate::ui::scroll::THICK / 2.0 * s, col, wake, crate::ui::hover::animations_on()) {
             log::debug(&format!("scrollbar failed: {e}"));
@@ -1344,10 +1362,10 @@ impl App {
         let (cw, ch) = island_size_dip(&self.cfg.current.island, self.size);
         self.hover.set_area(RectF { x: 0.0, y: 0.0, w: cw, h: ch });
         self.hover.sync(&self.hits);
-        let theme = self.cfg.current.active_theme();
-        let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+        let theme = self.island_theme();
+        let is_light = theme.is_light_surface();
         let (fill, rim) = if is_light {
-            (crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x1E), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x70))
+            (crate::config::Rgba(0x00, 0x00, 0x00, 0x0E), crate::config::Rgba(0x00, 0x00, 0x00, 0x18))
         } else {
             (crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x14), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x26))
         };
@@ -1750,6 +1768,7 @@ impl App {
                 self.on_identity(how);
                 self.route_to_panels(&e);
             }
+            AppEvent::BackdropTone { id, tone } => self.on_backdrop_tone(id, tone),
             AppEvent::ShowRequested => self.set_paused(false),
             AppEvent::ConfigError(e) => {
                 log::debug(&format!("config.toml: {e}"));
@@ -1861,15 +1880,56 @@ impl App {
         }
     }
 
-    /// The island's theme, its tint leaning towards the music's colour
-    /// while it plays (with that option on).
+    /// The island's theme, adapted to its live backdrop luminance when enabled
+    /// and leaning towards the music's colour while it plays.
     fn island_theme(&self) -> crate::config::Theme {
-        let theme = self.cfg.current.active_theme().clone();
+        let base = self.cfg.current.active_theme().clone();
+        let theme = if !self.solid_now && self.cfg.current.island.adaptive
+            && let Some(tone) = self.island_tone
+        {
+            crate::render::adaptive::adapt_theme(&base, tone, !self.cfg.current.general.windows_accent)
+        } else {
+            base
+        };
         let theme = match self.tinted {
             Some(c) => crate::config::Theme { tint: crate::render::music_tint(theme.tint, c), ..theme },
             None => theme,
         };
         if self.solid_now { solid_of(theme) } else { theme }
+    }
+
+    fn sync_island_sampler(&self) {
+        let active = self.cfg.current.island.adaptive
+            && !self.paused
+            && self.presence != Presence::Hidden
+            && self.visual.is_seen()
+            && !self.solid_now;
+        let target = active.then(|| crate::render::adaptive::SampleTarget {
+            id: crate::render::adaptive::SurfaceId::Island,
+            rect: self.target_rect,
+            monitor: self.monitor.rect,
+            side: None,
+        });
+        crate::render::adaptive::set_island_target(target);
+    }
+
+    fn on_backdrop_tone(&mut self, id: crate::render::adaptive::SurfaceId, tone: crate::render::adaptive::SurfaceTone) {
+        if !self.cfg.current.island.adaptive {
+            return;
+        }
+        match id {
+            crate::render::adaptive::SurfaceId::Island => {
+                if self.island_tone != Some(tone) {
+                    self.island_tone = Some(tone);
+                    self.set_island_theme();
+                    self.redraw();
+                    self.apply_hover();
+                }
+            }
+            crate::render::adaptive::SurfaceId::Dock(mon_id) => {
+                taskbar::on_backdrop_tone(&mon_id, tone);
+            }
+        }
     }
 
     fn set_island_theme(&mut self) {
@@ -1885,7 +1945,13 @@ impl App {
         if want != self.tinted || solid != self.solid_now {
             self.tinted = want;
             self.solid_now = solid;
-            self.set_island_theme();
+            if !self.cfg.current.island.adaptive {
+            self.island_tone = None;
+        }
+        crate::render::adaptive::set_enabled(self.cfg.current.island.adaptive);
+        crate::render::adaptive::set_base_theme(self.cfg.current.active_theme().clone());
+        self.set_island_theme();
+        self.sync_island_sampler();
         }
     }
 
@@ -1895,7 +1961,13 @@ impl App {
             // Changed in the file: an open Settings window follows too.
             crate::settings::window::reread();
         }
+        if !self.cfg.current.island.adaptive {
+            self.island_tone = None;
+        }
+        crate::render::adaptive::set_enabled(self.cfg.current.island.adaptive);
+        crate::render::adaptive::set_base_theme(self.cfg.current.active_theme().clone());
         self.set_island_theme();
+        self.sync_island_sampler();
         crate::calendar::feeds::set_notes(self.cfg.current.calendar.notes);
         crate::music::session::set_player(&self.cfg.current.music.player);
         crate::controls::audio::set_volume_sound(&self.cfg.current.popups.volume_sound);
@@ -1954,6 +2026,7 @@ impl App {
             p.on_visibility(show);
         }
         self.update_tick();
+        self.sync_island_sampler();
     }
 
     fn set_polling(&mut self, on: bool) {
@@ -1990,7 +2063,7 @@ impl App {
     /// Foreground hooks run only when something depends on them.
     fn update_foreground_watch(&self) {
         let i = &self.cfg.current.island;
-        if i.hide_in_fullscreen || i.fullscreen_clock || i.dodge != Dodge::Off || taskbar::enabled() {
+        if i.hide_in_fullscreen || i.fullscreen_clock || i.dodge != Dodge::Off || i.adaptive || taskbar::enabled() {
             foreground::start(self.hwnd());
         } else {
             foreground::stop();
@@ -2005,6 +2078,7 @@ impl App {
     }
 
     fn on_foreground(&mut self) {
+        crate::render::adaptive::nudge();
         let new = self.compute_presence();
         if new == self.presence {
             return;
@@ -2278,7 +2352,13 @@ impl App {
             }
             WM_SETTINGCHANGE => {
                 // Transparency effects switched on/off: glass or dense tint.
-                self.set_island_theme();
+                if !self.cfg.current.island.adaptive {
+            self.island_tone = None;
+        }
+        crate::render::adaptive::set_enabled(self.cfg.current.island.adaptive);
+        crate::render::adaptive::set_base_theme(self.cfg.current.active_theme().clone());
+        self.set_island_theme();
+        self.sync_island_sampler();
                 // The colours changed (the accent too): look again in a moment.
                 if colours_changed(lparam) {
                     if self.cfg.current.general.windows_accent || self.cfg.current.theme == config::SYSTEM_THEME {
@@ -2366,8 +2446,8 @@ impl App {
                         let s = self.monitor.scale;
                         self.tile_pressed = true;
                         let _ = self.visual.squeeze_tile_hover(2.0 * s, anim);
-                        let theme = self.cfg.current.active_theme();
-                        let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+                        let theme = self.island_theme();
+                        let is_light = theme.is_light_surface();
                         let bcol = if is_light {
                             crate::config::Rgba(theme.text.0, theme.text.1, theme.text.2, 0x32)
                         } else {

@@ -210,6 +210,8 @@ enum Deferred {
     Notifications(Vec<NotifItem>),
     /// Win and a digit (the app, and whether for a new window).
     Number(usize, bool),
+    /// Adaptive backdrop luminance tone for one monitor's dock.
+    BackdropTone(String, crate::render::adaptive::SurfaceTone),
 }
 
 thread_local! {
@@ -275,6 +277,8 @@ struct Host {
     windows_side: Option<Side>,
     cfg: TaskbarCfg,
     theme: Theme,
+    adaptive: bool,
+    adaptive_accent: bool,
     dev: RenderDevice,
     tx: EventSender,
     text: TextCache,
@@ -419,7 +423,13 @@ fn run(job: Deferred) {
         Deferred::Number(n, new) => slot.iter_mut().for_each(|h| h.on_number(n, new)),
         Deferred::Pins => slot.iter_mut().for_each(Host::on_windows_pins),
         Deferred::Net => slot.iter_mut().for_each(Host::on_net_changed),
+        Deferred::BackdropTone(mon_id, tone) => slot.iter_mut().for_each(|h| h.on_backdrop_tone(&mon_id, tone)),
     });
+}
+
+/// Applies an updated adaptive backdrop tone to the dock on `monitor_id`.
+pub fn on_backdrop_tone(monitor_id: &str, tone: crate::render::adaptive::SurfaceTone) {
+    run(Deferred::BackdropTone(monitor_id.to_string(), tone));
 }
 
 /// Starts, changes or stops the taskbar to match `cfg.taskbar`.
@@ -448,6 +458,13 @@ fn sync_slot(slot: &mut Option<Host>, cfg: &Config, dev: &RenderDevice, tx: &Eve
 /// Applies a changed config to a running host whose bars are in place.
 fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     h.cfg = cfg.taskbar.clone();
+    h.adaptive = cfg.island.adaptive;
+    h.adaptive_accent = !cfg.general.windows_accent;
+    if !h.adaptive {
+        for b in &mut h.bars {
+            b.tone = None;
+        }
+    }
     PACE.with(|p| p.set(h.cfg.speed.pace()));
     for b in &mut h.bars {
         b.set_pace(h.cfg.speed.pace());
@@ -469,6 +486,7 @@ fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     h.keep_space();
     h.refresh_hiding();
     h.keep_start_clear();
+    h.sync_dock_sampler();
 }
 
 /// Events the bar reacts to.
@@ -591,6 +609,8 @@ impl Host {
             windows_side,
             cfg: cfg.taskbar.clone(),
             theme: cfg.active_theme().clone(),
+            adaptive: cfg.island.adaptive,
+            adaptive_accent: !cfg.general.windows_accent,
             dev: dev.clone(),
             tx: tx.clone(),
             text: TextCache::default(),
@@ -672,6 +692,7 @@ impl Host {
         h.redraw_all();
         h.refresh_hiding();
         h.keep_start_clear();
+        h.sync_dock_sampler();
         h.arm_clock();
         h.arm_live_speed();
         h.watch_power();
@@ -866,21 +887,83 @@ impl Host {
 
     fn set_theme(&mut self, t: &Theme) {
         self.theme = t.clone();
-        for b in &mut self.bars {
-            if let Err(e) = b.visual.set_theme(t) {
+        for i in 0..self.bars.len() {
+            let resolved = self.bar_theme(i);
+            if let Err(e) = self.bars[i].visual.set_theme(&resolved) {
                 log::debug(&format!("taskbar theme failed: {e}"));
             }
         }
         self.redraw_all();
     }
 
+    /// Resolved theme for bar `i` (adapted to that monitor's live backdrop when enabled).
+    pub(super) fn bar_theme(&self, i: usize) -> Theme {
+        if self.adaptive
+            && let Some(tone) = self.bars.get(i).and_then(|b| b.tone)
+        {
+            crate::render::adaptive::adapt_theme(&self.theme, tone, self.adaptive_accent)
+        } else {
+            self.theme.clone()
+        }
+    }
+
+    /// Pre-samples `rect` for a newly opening Flyout / Menu / Preview / Tooltip so
+    /// it opens with exact contrast over its own background.
+    pub(super) fn popup_theme(&self, i: usize, rect: RectI) -> Theme {
+        if !self.adaptive {
+            return self.theme.clone();
+        }
+        let fallback = self.bars.get(i).and_then(|b| b.tone);
+        let tone = crate::render::adaptive::sample_pre_show(rect, &self.theme, fallback);
+        crate::render::adaptive::adapt_theme(&self.theme, tone, self.adaptive_accent)
+    }
+
+    pub(super) fn sync_dock_sampler(&self) {
+        if !self.adaptive {
+            crate::render::adaptive::set_dock_targets(Vec::new());
+            return;
+        }
+        let targets: Vec<crate::render::adaptive::SampleTarget> = self
+            .bars
+            .iter()
+            .filter(|b| b.hiding.place() == Place::Out)
+            .filter_map(|b| {
+                let dock = b.dock()?;
+                Some(crate::render::adaptive::SampleTarget {
+                    id: crate::render::adaptive::SurfaceId::Dock(b.monitor.id.clone()),
+                    rect: dock,
+                    monitor: b.monitor.rect,
+                    side: Some(b.side),
+                })
+            })
+            .collect();
+        crate::render::adaptive::set_dock_targets(targets);
+    }
+
+    fn on_backdrop_tone(&mut self, monitor_id: &str, tone: crate::render::adaptive::SurfaceTone) {
+        if !self.adaptive {
+            return;
+        }
+        let Some(i) = self.bars.iter().position(|b| b.monitor.id == monitor_id) else { return };
+        if self.bars[i].tone == Some(tone) {
+            return;
+        }
+        self.bars[i].tone = Some(tone);
+        let resolved = self.bar_theme(i);
+        if let Err(e) = self.bars[i].visual.set_theme(&resolved) {
+            log::debug(&format!("taskbar adaptive theme failed: {e}"));
+        }
+        self.redraw(i);
+    }
+
     fn scene(&mut self, i: usize) -> BarScene {
         let hwnd = self.bars[i].hwnd;
+        let accent = self.bar_theme(i).accent;
         let tasks = self.task_cells(i);
         let (tray, chevron) = self.tray_scene(i);
         BarScene {
             clock: self.cfg.clock.then(|| if self.side.is_vertical() { clock::clock_text_short() } else { clock::clock_text() }),
-            accent: self.theme.accent,
+            accent,
             hover: self.hover.filter(|(h, _)| *h == hwnd.0 as isize).map(|(_, p)| p),
             search: self.cfg.search,
             mic: self.mic_button(),
@@ -906,7 +989,8 @@ impl Host {
             return;
         }
         let scene = self.scene(i);
-        self.bars[i].draw(&self.dev, &self.text, &self.theme, scene);
+        let theme = self.bar_theme(i);
+        self.bars[i].draw(&self.dev, &self.text, &theme, scene);
         self.arm_sprite_gc(i);
         if self.main_bar() == Some(i) {
             self.publish_tray_rects_for(Some(i));
@@ -1121,6 +1205,7 @@ impl Host {
         self.redraw_all();
         self.refresh_hiding();
         self.keep_start_clear();
+        self.sync_dock_sampler();
         self.arm_live_speed();
         self.report_to_first_bar();
     }
@@ -1248,7 +1333,8 @@ impl Host {
     fn on_lens_frame_hwnd(&mut self, _key: isize) {}
 
     fn start_press_anim(&mut self, i: usize, hit: BarHit, x: i32, y: i32) {
-        if self.bars[i].press_hit(hit, x, y, &self.theme) {
+        let theme = self.bar_theme(i);
+        if self.bars[i].press_hit(hit, x, y, &theme) {
             self.arm_sprite_gc(i);
         }
     }
@@ -1628,7 +1714,8 @@ impl Host {
             // Hover tracking ends with each hover: armed again per part.
             track_leave(self.bars[i].hwnd, TME_HOVER | TME_LEAVE);
         }
-        self.bars[i].show_hover(part, &self.theme);
+        let theme = self.bar_theme(i);
+        self.bars[i].show_hover(part, &theme);
         self.peek_follows(i, part);
     }
 }
@@ -1731,6 +1818,7 @@ impl Drop for Host {
             SHELL_MSG.set(0);
         }
         self.bars.clear();
+        crate::render::adaptive::set_dock_targets(Vec::new());
         self.keeper = None;
         self.tx.send(AppEvent::WorkArea);
         if self.mode == Mode::Real

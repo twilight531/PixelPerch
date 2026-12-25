@@ -328,7 +328,7 @@ impl DockSprites {
         if dur.is_zero() {
             return;
         }
-        let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+        let is_light = theme.is_light_surface();
         let col = if is_light {
             Rgba(theme.text.0, theme.text.1, theme.text.2, 0x36)
         } else {

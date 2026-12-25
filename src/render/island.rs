@@ -688,10 +688,15 @@ impl IslandVisual {
 
     pub fn set_theme(&mut self, t: &Theme) -> Result<()> {
         let c = &self.dev_compositor;
-        let is_light = (u16::from(t.tint.0) + u16::from(t.tint.1) + u16::from(t.tint.2)) > 384;
-        // Vertical gradient specular rim (bright top edge -> soft 30% bottom edge, smooth-style).
-        let rim_top = if is_light { Rgba(0xFF, 0xFF, 0xFF, 0xCC) } else { Rgba(0xFF, 0xFF, 0xFF, 0x38) };
-        let rim_bot = Rgba(rim_top.0, rim_top.1, rim_top.2, (f32::from(rim_top.3) * 0.30).round() as u8);
+        let is_light = t.is_light_surface();
+        // Dual-polarity specular glass rim:
+        // - Light background: soft cool dark hairline (clean on white pages, never harsh on dark)
+        // - Dark background: crisp restrained white top specular highlight
+        let (rim_top, rim_bot) = if is_light {
+            (Rgba(0x00, 0x00, 0x00, 0x1E), Rgba(0x00, 0x00, 0x00, 0x10))
+        } else {
+            (Rgba(0xFF, 0xFF, 0xFF, 0x38), Rgba(0xFF, 0xFF, 0xFF, 0x11))
+        };
         let rim_grad = c.CreateLinearGradientBrush()?;
         rim_grad.SetStartPoint(Vector2 { x: 0.0, y: 0.0 })?;
         rim_grad.SetEndPoint(Vector2 { x: 0.0, y: 1.0 })?;

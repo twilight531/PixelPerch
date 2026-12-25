@@ -211,12 +211,14 @@ impl Host {
                 SetCapture(hwnd);
             }
             self.tip.hide();
-            let scale = self.flyout.as_ref().and_then(|f| self.bars.get(f.bar)).map_or(1.0, |b| b.monitor.scale);
+            let bar_idx = self.flyout.as_ref().map(|f| f.bar).unwrap_or(0);
+            let scale = self.bars.get(bar_idx).map_or(1.0, |b| b.monitor.scale);
             if let Some(icon) = self.tray_view.more.get(p.icon).cloned()
                 && let Some(bmp) = self.tray_bitmap(&icon, scale)
             {
                 let (cx, cy) = cursor_pos();
-                self.drag_ghost = DragGhost::open(&self.dev, &self.text, &self.theme, &bmp, scale, cx, cy).ok();
+                let t = self.bar_theme(bar_idx);
+                self.drag_ghost = DragGhost::open(&self.dev, &self.text, &t, &bmp, scale, cx, cy).ok();
             }
         }
         if let Some(g) = &self.drag_ghost {
@@ -289,7 +291,8 @@ impl Host {
                     && let Some(bmp) = self.tray_bitmap(&icon, scale)
                 {
                     let (cx, cy) = cursor_pos();
-                    self.drag_ghost = DragGhost::open(&self.dev, &self.text, &self.theme, &bmp, scale, cx, cy).ok();
+                    let t = self.bar_theme(i);
+                    self.drag_ghost = DragGhost::open(&self.dev, &self.text, &t, &bmp, scale, cx, cy).ok();
                 }
             }
         }

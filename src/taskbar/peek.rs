@@ -180,6 +180,8 @@ pub struct Peek {
     pub anchor: RectI,
     /// Where it is (screen px).
     pub rect: RectI,
+    /// Resolved adaptive theme for this preview popup.
+    pub theme: Theme,
     pub windows: Vec<isize>,
     pub hover: Option<PeekHit>,
     pub pressed: Option<(PeekHit, bool)>,
@@ -205,6 +207,13 @@ pub struct PeekOf<'a> {
 }
 
 impl Peek {
+    pub fn target_rect(count: usize, anchor: RectI, mon: &MonitorInfo, side: Side) -> RectI {
+        let s = mon.scale;
+        let (_, size) = cards(count, side.is_vertical());
+        let (w, h) = ((size.0 * s).round() as i32, (size.1 * s).round() as i32);
+        geometry::beside(anchor, w, h, mon.rect, (DOCK_GAP * s).round() as i32, side)
+    }
+
     pub fn open(dev: &RenderDevice, theme: &Theme, of: PeekOf) -> Result<Peek> {
         register_class();
         let s = of.monitor.scale;
@@ -242,6 +251,7 @@ impl Peek {
             bar: of.bar,
             anchor: of.anchor,
             rect,
+            theme: theme.clone(),
             windows: of.windows,
             hover: None,
             pressed: None,

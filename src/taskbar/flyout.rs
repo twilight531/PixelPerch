@@ -317,20 +317,27 @@ pub struct Flyout {
 }
 
 impl Flyout {
-    /// A hidden flyout beside `anchor` (screen px). `show` puts it up.
-    pub fn open(dev: &RenderDevice, theme: &Theme, kind: FlyoutKind, anchor: RectI, mon: &MonitorInfo, side: Side, size_dip: (f32, f32)) -> Result<Flyout> {
-        register_class();
+    /// Computes the screen-space target rect for a flyout before creating it.
+    pub fn target_rect(kind: &FlyoutKind, anchor: RectI, mon: &MonitorInfo, side: Side, size_dip: (f32, f32)) -> RectI {
         let s = mon.scale;
         let (w, h) = ((size_dip.0 * s).round() as i32, (size_dip.1 * s).round() as i32);
         let gap = (GAP * s).round() as i32;
-        let pad = (crate::render::island::SHADOW_PAD_DIP * s).round() as i32;
-        let r = if matches!(kind, FlyoutKind::Menu(MenuOf::TaskApp(_))) {
+        if matches!(kind, FlyoutKind::Menu(MenuOf::TaskApp(_))) {
             cursor_popup_rect(anchor, w, h, mon.rect)
         } else if matches!(kind, FlyoutKind::Menu(MenuOf::Task(_))) {
             geometry::beside(anchor, w, h, mon.rect, gap, side)
         } else {
             geometry::flyout_rect(anchor, w, h, mon.rect, gap, side)
-        };
+        }
+    }
+
+    /// A hidden flyout beside `anchor` (screen px). `show` puts it up.
+    pub fn open(dev: &RenderDevice, theme: &Theme, kind: FlyoutKind, anchor: RectI, mon: &MonitorInfo, side: Side, size_dip: (f32, f32)) -> Result<Flyout> {
+        register_class();
+        let s = mon.scale;
+        let (w, h) = ((size_dip.0 * s).round() as i32, (size_dip.1 * s).round() as i32);
+        let pad = (crate::render::island::SHADOW_PAD_DIP * s).round() as i32;
+        let r = Self::target_rect(&kind, anchor, mon, side, size_dip);
         let (ox, oy) = pop_origin(r, anchor);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -358,8 +365,7 @@ impl Flyout {
             visual.content_from_island();
             visual.set_pace(super::pace());
             visual.set_theme(theme)?;
-            let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
-            let _ = visual.enable_shadow(dev, s, is_light);
+            let _ = visual.enable_shadow(dev, s, theme.is_light_surface());
             visual.resize_content(dev, w as f32, h as f32)?;
             let size = Vector2 { x: w as f32, y: h as f32 };
             visual.set_shape(size, Vector2 { x: pad as f32, y: pad as f32 }, RADIUS * s, None, 0.0, false)?;

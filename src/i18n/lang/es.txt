@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	Esto reemplaza tu confi
 The backup couldn't be saved.	No se pudo guardar la copia de seguridad.
 This is no PixelPerch backup, or it is damaged.	No es una copia de seguridad de PixelPerch, o está dañada.
 The backup couldn't be restored. Nothing was changed.	No se pudo restaurar la copia de seguridad. No se ha cambiado nada.
+Adaptive backdrop ink	Color adaptable al fondo
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	Adapta automáticamente el texto, los iconos y el borde de cristal al brillo detrás de la isla y el dock

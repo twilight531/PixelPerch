@@ -771,3 +771,5 @@ This replaces your settings, notes, tasks and reminders.	הפעולה מחליפ
 The backup couldn't be saved.	לא ניתן היה לשמור את הגיבוי.
 This is no PixelPerch backup, or it is damaged.	זה אינו גיבוי של PixelPerch, או שהוא פגום.
 The backup couldn't be restored. Nothing was changed.	לא ניתן היה לשחזר את הגיבוי. דבר לא השתנה.
+Adaptive backdrop ink	דיו מותאם לרקע
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	מתאים אוטומטית טקסט, סמלים ומסגרת זכוכית לבהירות שמאחורי האי והמעגן

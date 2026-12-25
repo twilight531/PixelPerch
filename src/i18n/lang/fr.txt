@@ -770,3 +770,5 @@ This replaces your settings, notes, tasks and reminders.	Cela remplace vos param
 The backup couldn't be saved.	La sauvegarde n’a pas pu être enregistrée.
 This is no PixelPerch backup, or it is damaged.	Ce n’est pas une sauvegarde PixelPerch, ou elle est endommagée.
 The backup couldn't be restored. Nothing was changed.	La sauvegarde n’a pas pu être restaurée. Rien n’a été modifié.
+Adaptive backdrop ink	Encre adaptative au fond
+Automatically adapts text, icons and glass rim to the brightness behind the island and dock	Adapte automatiquement le texte, les icônes et la bordure en verre à la luminosité derrière l'îlot et le dock

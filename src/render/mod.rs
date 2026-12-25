@@ -1,4 +1,5 @@
 pub mod acrylic;
+pub mod adaptive;
 pub mod device;
 pub mod image;
 pub mod island;
