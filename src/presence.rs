@@ -54,11 +54,29 @@ pub fn rest_size(presence: Presence, live: bool, idle: Idle, music_line: bool, m
     }
 }
 
+/// The size the island takes while closed; `autohide` collapses it to the
+/// invisible top-edge trigger strip regardless of music or window state.
+pub fn rest_size_for(presence: Presence, live: bool, idle: Idle, music_line: bool, music_title: bool, autohide: bool) -> SizeClass {
+    if presence == Presence::FullscreenClock {
+        return SizeClass::Idle;
+    }
+    if autohide {
+        return SizeClass::Slim;
+    }
+    rest_size(presence, live, idle, music_line, music_title)
+}
+
+/// Whether the island in `size` is not drawn at all: either `autohide` is on
+/// (completely hidden until hovered, except popups/expanded) or idle-hidden.
+pub fn unseen_for(size: SizeClass, live: bool, idle: Idle, autohide: bool) -> bool {
+    size == SizeClass::Slim && (autohide || (!live && idle == Idle::Hidden))
+}
+
 /// Whether the island in `size` is not drawn at all: nothing is going on
 /// (`live`) and that should show nothing. Its window stays where the thin
 /// line is, so pointing there opens it.
 pub fn unseen(size: SizeClass, live: bool, idle: Idle) -> bool {
-    size == SizeClass::Slim && !live && idle == Idle::Hidden
+    unseen_for(size, live, idle, false)
 }
 
 pub fn opens_on_hover(open_on: OpenOn) -> bool {

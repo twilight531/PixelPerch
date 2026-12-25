@@ -169,6 +169,15 @@ pub fn pages() -> Vec<Page> {
                 row(k!("Hide in fullscreen"), k!("Games and videos get the whole screen"), toggle("island", "hide_in_fullscreen", |c| c.island.hide_in_fullscreen)),
                 row(k!("Always show clock in fullscreen"), k!("Keeps the clock pill visible even when a fullscreen app is open"), toggle("island", "fullscreen_clock", |c| c.island.fullscreen_clock)),
                 row(
+                    if crate::i18n::current().locale().starts_with("zh") { "彻底隐藏灵动岛" } else { "Auto-hide completely" },
+                    if crate::i18n::current().locale().starts_with("zh") {
+                        "平时完全隐藏（和 Dock 一样），光标移到屏幕顶部中央时显现"
+                    } else {
+                        "Stay completely invisible until the pointer reaches the top-center edge"
+                    },
+                    toggle("island", "autohide", |c| c.island.autohide),
+                ).apart(),
+                row(
                     k!("Over maximised windows"),
                     k!("Shrink to a thin line so it never covers tabs"),
                     Control::Choice {
@@ -180,6 +189,11 @@ pub fn pages() -> Vec<Page> {
                 ),
                 row(k!("Keep room for the island"), k!("Maximised and snapped windows stop below it"), toggle("island", "reserve", |c| c.island.reserve)),
                 row(k!("Thin line thickness"), k!("How thick the line is over maximised windows"), slider("island", "slim_h", SLIM_H_MIN, SLIM_H_MAX, 1.0, "", |c| c.island.slim_h.clamp(SLIM_H_MIN, SLIM_H_MAX))),
+                row(
+                    if crate::i18n::current().locale().starts_with("zh") { "细条宽度" } else { "Thin line width" },
+                    if crate::i18n::current().locale().starts_with("zh") { "隐藏贴边细条与悬停感应区的宽度" } else { "Width of the hidden edge line and hover trigger" },
+                    slider("island", "slim_w", 48.0, 180.0, 4.0, "", |c| c.island.slim_w.clamp(48.0, 180.0)),
+                ),
                 row(
                     k!("When nothing is playing"),
                     k!("What the closed island shows"),

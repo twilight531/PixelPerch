@@ -371,13 +371,21 @@ impl IslandVisual {
         let snap_off = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector3(Floor(m.offset.X + 0.5), Floor(m.offset.Y + 0.5), 0)"))?;
         snap_off.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
         island.StartAnimation(&HSTRING::from("Offset"), &snap_off)?;
-        let follow_r = c.CreateExpressionAnimationWithExpression(&HSTRING::from("m.radius"))?;
+        let follow_r = c.CreateExpressionAnimationWithExpression(&HSTRING::from(
+            "Vector2(Min(m.radius.X, island.Size.X * 0.5), Min(m.radius.Y, island.Size.Y * 0.5))",
+        ))?;
         follow_r.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
+        follow_r.SetReferenceParameter(&HSTRING::from("island"), &island)?;
         geometry.StartAnimation(&HSTRING::from("CornerRadius"), &follow_r)?;
 
-        // Lock the 1px vector rim's corner radius to `motion.radius` (Offset & Size bound in `bind_body_clip`).
-        let rim_rad = c.CreateExpressionAnimationWithExpression(&HSTRING::from("Vector2(Max(m.radius.X - 0.5, 0.0), Max(m.radius.Y - 0.5, 0.0))"))?;
+        // Lock the 1px vector rim's corner radius to clamped `motion.radius` so
+        // expanding from a thin slim line to a large island morphs fluidly with
+        // zero radius snap or rim loss.
+        let rim_rad = c.CreateExpressionAnimationWithExpression(&HSTRING::from(
+            "Vector2(Max(Min(m.radius.X, island.Size.X * 0.5) - 0.5, 0.0), Max(Min(m.radius.Y, island.Size.Y * 0.5) - 0.5, 0.0))",
+        ))?;
         rim_rad.SetReferenceParameter(&HSTRING::from("m"), &motion)?;
+        rim_rad.SetReferenceParameter(&HSTRING::from("island"), &island)?;
         rim_geo.StartAnimation(&HSTRING::from("CornerRadius"), &rim_rad)?;
 
         let shoulders = Shoulders::new(c, &dev.d2d_factory, &root, &island)?;
@@ -959,13 +967,15 @@ impl IslandVisual {
             return self.motion.StartAnimation(&HSTRING::from("radius"), &at_once2(c, r)?);
         }
 
-        // Asymmetric smooth-style springs: slight lively bounce on expand (`zeta=0.78`),
-        // critically damped (`zeta=1.0`) on shrink so retreating never overshoots.
-        let (damping, period_100ns) = if shrinking { (1.0_f32, 526_000_i64) } else { (0.78_f32, 620_000_i64) };
+        // Asymmetric springs: subtle organic settle on expand (`zeta=0.84`, ~0.8% micro-overshoot
+        // safely inside the window's overshoot pad so the 1px rim never clips) and critically
+        // damped (`zeta=1.0`) on shrink. Radius blooms briskly with `zeta=1.0` so corners morph
+        // smoothly in lockstep with size rather than lagging behind and snapping late.
+        let (damping, period_100ns) = if shrinking { (1.0_f32, 480_000_i64) } else { (0.84_f32, 540_000_i64) };
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
         self.motion.StartAnimation(&HSTRING::from("size"), &spring2_tuned(c, self.pace, damping, period_100ns, size)?)?;
         self.motion.StartAnimation(&HSTRING::from("offset"), &spring3_tuned(c, self.pace, damping, period_100ns, off3)?)?;
-        self.motion.StartAnimation(&HSTRING::from("radius"), &spring2_tuned(c, self.pace, damping, period_100ns, r)?)?;
+        self.motion.StartAnimation(&HSTRING::from("radius"), &spring2_tuned(c, self.pace, 1.0, 360_000, r)?)?;
         batch.End()?;
 
         let hwnd = self.hwnd;

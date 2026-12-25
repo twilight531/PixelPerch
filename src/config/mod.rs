@@ -181,6 +181,9 @@ pub struct IslandCfg {
     /// Keeps the clock pill visible even when a fullscreen app is open.
     pub fullscreen_clock: bool,
     pub dodge: Dodge,
+    /// Completely hide the closed island (zero pixels lit, even while playing)
+    /// until the pointer moves to the top-center trigger zone or a popup fires.
+    pub autohide: bool,
     pub idle: Idle,
     pub clock_date: ClockDate,
     pub slim_w: f32,
@@ -217,25 +220,26 @@ impl IslandCfg {
 impl Default for IslandCfg {
     fn default() -> Self {
         Self {
-            shape: Shape::Hanging,
-            collapsed_w: 200.0,
+            shape: Shape::Floating,
+            collapsed_w: 176.0,
             collapsed_h: 34.0,
             expanded_w: 560.0,
-            expanded_h: 260.0,
+            expanded_h: 264.0,
             radius_collapsed: 17.0,
-            radius_expanded: 28.0,
-            top_offset: 8.0,
-            collapse_delay_ms: 350,
+            radius_expanded: 26.0,
+            top_offset: 6.0,
+            collapse_delay_ms: 300,
             open_on: OpenOn::Hover,
             key: Hotkey::default(),
             hover_delay_ms: 250,
             hide_in_fullscreen: true,
             fullscreen_clock: false,
             dodge: Dodge::Slim,
+            autohide: false,
             idle: Idle::Clock,
             clock_date: ClockDate::Day,
-            slim_w: 120.0,
-            slim_h: 6.0,
+            slim_w: 88.0,
+            slim_h: 4.0,
             solid: false,
             opacity: None,
             music_line: false,
@@ -259,7 +263,9 @@ pub struct Theme {
     pub chosen: bool,
 }
 
-const ACCENT: Rgba = Rgba(0x2B, 0xE4, 0xEA, 0xFF);
+/// Apple macOS / iOS System Blue (adaptive dark & light mode luminance).
+const ACCENT: Rgba = Rgba(0x0A, 0x84, 0xFF, 0xFF);
+const ACCENT_LIGHT: Rgba = Rgba(0x00, 0x7A, 0xFF, 0xFF);
 const WHITE: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0xFF);
 const WHITE_DIM: Rgba = Rgba(0xFF, 0xFF, 0xFF, 0x99);
 const INK: Rgba = Rgba(0x1C, 0x1C, 0x1E, 0xFF);
@@ -344,7 +350,7 @@ fn light_theme() -> Theme {
         tint: Rgba(0xF2, 0xF2, 0xF7, 0xB3),
         text: INK,
         subtext: INK_DIM,
-        accent: ACCENT,
+        accent: ACCENT_LIGHT,
         chosen: false,
     }
 }
@@ -785,10 +791,10 @@ impl Default for TaskbarCfg {
             width: BarWidth::Fit,
             clock: false,
             wheel_volume: false,
-            height: 48.0,
-            gap: 8.0,
-            radius: 14.0,
-            icons: 100.0,
+            height: 46.0,
+            gap: 6.0,
+            radius: 16.0,
+            icons: 105.0,
             pinned: None,
             windows_pins: None,
             tray_order: Vec::new(),
@@ -1104,7 +1110,7 @@ mod tests {
     fn taskbar_defaults_off_48_all_monitors_not_imported() {
         let t = Config::default().taskbar;
         assert!(!t.enabled && !t.preview);
-        assert_eq!((t.monitors, t.edge, t.height, t.pinned.clone()), (BarMonitors::All, BarEdge::Auto, 48.0, None));
+        assert_eq!((t.monitors, t.edge, t.height, t.pinned.clone()), (BarMonitors::All, BarEdge::Auto, 46.0, None));
     }
 
     #[test]
@@ -1147,7 +1153,7 @@ mod tests {
     #[test]
     fn an_island_dock_gap_defaults_to_8_and_is_clamped() {
         let island = TaskbarCfg { shape: BarShape::Island, ..TaskbarCfg::default() };
-        assert_eq!(island.gap_dip(), 8.0);
+        assert_eq!(island.gap_dip(), 6.0);
         assert_eq!(TaskbarCfg { gap: 99.0, ..island }.gap_dip(), 24.0);
     }
 
@@ -1311,8 +1317,8 @@ speed = \"quick\"
         assert_eq!(c.theme, "glass");
         assert!(!c.music.lyrics);
         assert_eq!(c.clipboard.max_items, 200);
-        assert_eq!(c.island.collapsed_w, 200.0);
-        assert_eq!(c.island.shape, Shape::Hanging);
+        assert_eq!(c.island.collapsed_w, 176.0);
+        assert_eq!(c.island.shape, Shape::Floating);
     }
 
     #[test]
@@ -1335,7 +1341,7 @@ speed = \"quick\"
     fn themes_are_listed_built_in_ones_first() {
         let c = parse("[themes.aqua]\ntint=\"#101010\"").unwrap();
         let names = c.theme_names();
-        assert_eq!((names[0], names[1], *names.last().unwrap()), ("wallpaper", "glass", "aqua"));
+        assert_eq!((names[0], names[1], *names.last().unwrap()), ("system", "wallpaper", "aqua"));
         assert_eq!(names.len(), c.themes.len());
         assert_eq!(parse("theme = \"ocean\"").unwrap().active_theme().accent, Rgba(0x66, 0xCC, 0xFF, 0xFF));
     }
@@ -1385,9 +1391,10 @@ speed = \"quick\"
         let i = parse("").unwrap().island;
         assert_eq!(i.hover_delay_ms, 250);
         assert_eq!(i.dodge, Dodge::Slim);
-        assert_eq!((i.slim_w, i.slim_h), (120.0, 6.0));
-        assert_eq!(parse("[island]
-dodge = \"off\"").unwrap().island.dodge, Dodge::Off);
+        assert!(!i.autohide);
+        assert_eq!((i.slim_w, i.slim_h), (88.0, 4.0));
+        assert_eq!(parse("[island]\ndodge = \"off\"\nautohide = true").unwrap().island.dodge, Dodge::Off);
+        assert!(parse("[island]\nautohide = true").unwrap().island.autohide);
     }
 
     #[test]

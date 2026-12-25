@@ -37,7 +37,7 @@ use crate::popups::volume_keys::{self, VolumeKeys};
 use crate::setup::identity::Outcome;
 use crate::popups::{self as popup, PopupKind, PopupQueue};
 use crate::preview::{Preview, Signal};
-use crate::presence::{HoverDwell, Presence, ToggleDecision, catch_zone, closed_click_through, hover_zone, opens_on_hover, presence, rest_size, toggle_action, unseen};
+use crate::presence::{HoverDwell, Presence, ToggleDecision, catch_zone, closed_click_through, hover_zone, opens_on_hover, presence, rest_size_for, toggle_action, unseen_for};
 use crate::render::device::RenderDevice;
 use crate::render::island::IslandVisual;
 use crate::search::panel::SearchAction;
@@ -486,6 +486,17 @@ fn arrange_panels(ids: &[PanelId], mut old: Vec<Box<dyn Panel>>, tx: &EventSende
             None => make_panel(*id, tx),
         })
         .collect()
+}
+
+/// Invisible spring-overshoot padding (DIP) around `frame_rect` on left, right,
+/// and bottom so the island's 1px specular rim never clips against the Win32
+/// window edge during expand animations.
+const OVERSHOOT_PAD_DIP: f32 = 10.0;
+
+fn island_window_frame(area: RectI, scale: f32, cfg: &crate::config::IslandCfg) -> RectI {
+    let f = frame_rect(area, scale, cfg);
+    let pad = (OVERSHOOT_PAD_DIP * scale).round() as i32;
+    RectI { left: f.left - pad, top: f.top, right: f.right + pad, bottom: f.bottom + pad }
 }
 
 fn read_config_text() -> String {
@@ -942,7 +953,7 @@ impl App {
     fn rest_size(&self) -> SizeClass {
         let island = &self.cfg.current.island;
         let wide_music = island.music_title || (self.cfg.current.music.lyrics && self.cfg.current.music.closed_lyrics);
-        rest_size(self.presence, self.is_live(), island.idle, island.music_line, wide_music)
+        rest_size_for(self.presence, self.is_live(), island.idle, island.music_line, wide_music, island.autohide)
     }
 
     /// Whether music started or ended while closed, for another size, or to
@@ -950,7 +961,7 @@ impl App {
     fn rest_changed(&self) -> bool {
         let closed = self.size != SizeClass::Expanded && !self.size.is_popup();
         let rest = self.rest_size();
-        let seen = !unseen(rest, self.is_live(), self.cfg.current.island.idle);
+        let seen = !unseen_for(rest, self.is_live(), self.cfg.current.island.idle, self.cfg.current.island.autohide);
         closed && !self.paused && self.presence != Presence::Hidden && (self.size != rest || self.visual.is_seen() != seen)
     }
 
@@ -985,9 +996,9 @@ impl App {
         let area = self.island_area();
         let target = island_rect(area, scale, island, size);
         let (radius, hang, shoulder) = shape_of(island, size, scale);
-        let seen = !unseen(size, self.is_live(), island.idle);
+        let seen = !unseen_for(size, self.is_live(), island.idle, island.autohide);
         let tsize = Vector2 { x: target.width() as f32, y: target.height() as f32 };
-        let frame = frame_rect(area, scale, island);
+        let frame = island_window_frame(area, scale, island);
         let moved = self.window_rect != frame;
         if moved {
             self.move_window(frame)?;
@@ -1032,7 +1043,7 @@ impl App {
 
     /// A bar came, went or moved: the island goes below it, or back up.
     fn follow_work_area(&mut self) {
-        let frame = frame_rect(self.island_area(), self.monitor.scale, &self.cfg.current.island);
+        let frame = island_window_frame(self.island_area(), self.monitor.scale, &self.cfg.current.island);
         if frame != self.window_rect
             && let Err(e) = self.place(self.size, false)
         {
@@ -1056,7 +1067,8 @@ impl App {
     }
 
     fn idle_hidden(&self) -> bool {
-        !allows_island_action(self.paused, self.presence) || unseen(self.size, self.is_live(), self.cfg.current.island.idle)
+        !allows_island_action(self.paused, self.presence)
+            || unseen_for(self.size, self.is_live(), self.cfg.current.island.idle, self.cfg.current.island.autohide)
     }
 
     /// The window has room for the open island. Only the pill should catch clicks when closed.
@@ -1105,7 +1117,6 @@ impl App {
         let full = RectF { x: sh, y: 0.0, w: cw - 2.0 * sh, h: ch };
         let size = self.size;
         let active = self.active;
-        let marker = self.tab_slide.frame(Self::now_ms());
         let order: Vec<PanelId> = self.panels.iter().map(|p| p.id()).collect();
         let popup_kind = self.popups.current(Self::now_ms()).cloned();
         let live = self.panels.iter().find_map(|p| p.live());
@@ -2217,7 +2228,10 @@ impl App {
             hover_zone(self.target_rect, self.area.top)
         } else {
             let px = |d: f32| (d * self.monitor.scale).round() as i32;
-            catch_zone(self.target_rect, self.area.top, self.monitor.rect.top, px(BAR_CLEAR_DIP), px(BAR_CATCH_DIP))
+            let z = catch_zone(self.target_rect, self.area.top, self.monitor.rect.top, px(BAR_CLEAR_DIP), px(BAR_CATCH_DIP));
+            // Keep at least a 6 DIP tall top-edge trigger zone so a 2-4 DIP slim line
+            // or completely auto-hidden island catches the pointer effortlessly.
+            RectI { bottom: z.bottom.max(z.top + px(6.0)), ..z }
         }
     }
 
