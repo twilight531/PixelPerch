@@ -45,7 +45,7 @@ use crate::taskbar::{self, clock};
 use crate::tools::{self, News, capture, picker::{self, Picked, Picker}};
 use crate::ui::hit::{Action, HitRegion, drag_action, drag_out, hit_test};
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
-use crate::ui::tabs::{TAB_ROW_HEIGHT, TabSlide, TabWheel, draw_tabs, draw_update, step_tab};
+use crate::ui::tabs::{IslandTabs, TAB_ROW_HEIGHT, TabSlide, TabWheel, draw_update, layout_tabs, step_tab};
 use crate::ui::touch::{self, Lift, TouchDrag};
 use crate::update::{self, Finished, Status};
 use crate::window::tray::{Tray, TrayCommand};
@@ -101,6 +101,9 @@ const REST_MS: u32 = 60_000;
 const ACCENT_WAIT_MS: u32 = 300;
 /// One-shot timer for the next synced lyric line on the closed island.
 const TIMER_LYRIC: usize = 18;
+/// Sweeps finished click radial bloom visuals from `panel_stage`.
+const TIMER_BLOOM_GC: usize = 19;
+const BLOOM_GC_MS: u32 = 500;
 /// The pointer moving over a scrolling tab wakes its bar this often at most (ms).
 const BAR_WAKE_MS: u64 = 500;
 const AREA_AGAIN_MS: u32 = 400;
@@ -210,6 +213,10 @@ pub struct App {
     tab_slide: TabSlide,
     /// Animate the compositor tab indicator dot on the next redraw (true on tab switch).
     tab_dot_animate: bool,
+    /// GPU-composited top tab icon row (no gray hover mask, spring lift + press bounce).
+    island_tabs: IslandTabs,
+    /// Whether a panel tile/button is currently squeezed by mouse-down.
+    tile_pressed: bool,
     /// A finger on the open island, from touch-down to lift.
     touch: Option<TouchDrag>,
     /// The active panel follows the pointer until the button is up.
@@ -492,6 +499,7 @@ impl App {
         let mut visual = IslandVisual::new(&dev, hwnd)?;
         visual.content_from_island();
         visual.set_theme(cfg.active_theme())?;
+        let island_tabs = IslandTabs::new(visual.compositor(), visual.tabs_layer());
         let monitor = choose_monitor(&cfg).unwrap_or(MonitorInfo {
             id: String::new(),
             rect: RectI { left: 0, top: 0, right: 1920, bottom: 1080 },
@@ -552,6 +560,8 @@ impl App {
             tab_wheel: TabWheel::default(),
             tab_slide: TabSlide::default(),
             tab_dot_animate: false,
+            island_tabs,
+            tile_pressed: false,
             touch: None,
             pressed_in: false,
             half_char: None,
@@ -883,8 +893,9 @@ impl App {
             return;
         };
         if self.size != size {
-            let _ = self.visual.set_content_opacity(0.0);
+            let _ = self.visual.set_content_opacity(1.0);
             let _ = self.visual.set_bars(None);
+            self.island_tabs.set_visible(false);
             // A shrink (from the music's wider island) would show the popup at
             // its old place, on the left, until the shape settled.
             self.visual.snap_content_next_shape();
@@ -893,7 +904,9 @@ impl App {
                 return;
             }
             self.redraw();
-            let _ = self.visual.fade_content(1.0, FADE_IN_MS, FADE_IN_DELAY_MS);
+            let (cw, _) = island_size_dip(&self.cfg.current.island, size);
+            let s = self.monitor.scale;
+            let _ = self.visual.animate_popup_in(cw * s, s, crate::ui::hover::animations_on());
         } else {
             // A notification can replace a passive popup of the same size.
             self.sync_closed_input(!self.shrinking);
@@ -1075,6 +1088,8 @@ impl App {
             log::debug(&format!("content settle failed: {e}"));
         }
         if self.size != SizeClass::Expanded {
+            self.island_tabs.set_visible(false);
+            let _ = self.visual.reset_stage();
             self.redraw();
             let _ = self.visual.fade_content(1.0, FADE_IN_MS, 0);
         }
@@ -1103,11 +1118,13 @@ impl App {
         let panels = &mut self.panels;
         let mut hits = Vec::new();
         let mut shapes = Vec::new();
+        let mut tab_slots = Vec::new();
         let res = draw_on(self.visual.content_surface(), &self.dev.dwrite, &self.text, &theme, self.monitor.scale, |p| {
             match size {
                 SizeClass::Expanded => {
                     p.keep_shapes();
-                    let area = draw_tabs(p, full, &order, order[active], marker, false, &mut hits);
+                    let (slots, area) = layout_tabs(full, &order, &mut hits);
+                    tab_slots = slots;
                     if matches!(update::status(), Status::Ready(_)) {
                         draw_update(p, full, order.len(), &mut hits);
                     }
@@ -1166,12 +1183,16 @@ impl App {
         self.hits = hits;
         self.hover.set_shapes(shapes);
         let animate_dot = std::mem::take(&mut self.tab_dot_animate);
+        let anim_on = crate::ui::hover::animations_on();
         if size == SizeClass::Expanded {
-            let d = crate::ui::tabs::dot_rect(full, order.len(), active);
             let s = self.monitor.scale;
+            self.island_tabs.set_visible(true);
+            self.island_tabs.sync(&self.dev, &self.text, &theme, s, order[active], &tab_slots, anim_on);
+            let d = crate::ui::tabs::dot_rect(full, order.len(), active);
             let px = RectF { x: d.x * s, y: d.y * s, w: d.w * s, h: d.h * s };
-            let _ = self.visual.set_tab_dot(Some(px), 2.0 * s, theme.text, animate_dot && crate::ui::hover::animations_on());
+            let _ = self.visual.set_tab_dot(Some(px), 2.0 * s, theme.text, animate_dot && anim_on);
         } else {
+            self.island_tabs.set_visible(false);
             let _ = self.visual.set_tab_dot(None, 0.0, theme.text, false);
         }
         // What is under a pointer that stands still may have changed.
@@ -1275,22 +1296,48 @@ impl App {
         self.redraw();
     }
 
-    /// Lights what the pointer is over (or puts the light out), from the hit
-    /// regions of the last drawing.
+    /// Lights what the pointer is over:
+    /// - Top tab icons: backdrop-free GPU lift + 1.18x scale (`IslandTabs`).
+    /// - Panel tiles / buttons / rows: gliding glass highlight + 1px specular border (`set_tile_hover`).
     fn apply_hover(&mut self) {
+        let s = self.monitor.scale;
+        let anim = crate::ui::hover::animations_on();
         if self.size != SizeClass::Expanded {
             self.hover.set_pointer(None);
-        }
-        let (cw, ch) = island_size_dip(&self.cfg.current.island, self.size);
-        self.hover.set_area(RectF { x: 0.0, y: 0.0, w: cw, h: ch });
-        if !self.hover.sync(&self.hits) {
+            self.island_tabs.set_hover(None, s, anim);
+            let _ = self.visual.set_tile_hover(None, 0.0, crate::config::Rgba(0, 0, 0, 0), crate::config::Rgba(0, 0, 0, 0), anim);
             return;
         }
-        let s = self.monitor.scale;
-        let text = self.cfg.current.active_theme().text;
+        // Check top tab row first: clean icon hover with zero gray backdrop box.
+        let tab_hit = self.hover.pointer().and_then(|(x, y)| {
+            if y < TAB_ROW_HEIGHT {
+                hit_test(&self.hits, x, y).and_then(|h| match h.action {
+                    Action::SelectTab(id) => Some(id),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        });
+        self.island_tabs.set_hover(tab_hit, s, anim);
+        if tab_hit.is_some() {
+            let _ = self.visual.set_tile_hover(None, 0.0, crate::config::Rgba(0, 0, 0, 0), crate::config::Rgba(0, 0, 0, 0), anim);
+            return;
+        }
+
+        let (cw, ch) = island_size_dip(&self.cfg.current.island, self.size);
+        self.hover.set_area(RectF { x: 0.0, y: 0.0, w: cw, h: ch });
+        self.hover.sync(&self.hits);
+        let theme = self.cfg.current.active_theme();
+        let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+        let (fill, rim) = if is_light {
+            (crate::config::Rgba(0x00, 0x00, 0x00, 0x10), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x80))
+        } else {
+            (crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x16), crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x28))
+        };
         let lit = self.hover.lit().map(|(r, radius)| (RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }, radius * s));
         let (r, radius) = lit.unzip();
-        if let Err(e) = self.visual.set_hover(r, radius.unwrap_or(0.0), crate::config::Rgba(text.0, text.1, text.2, HOVER_ALPHA), crate::ui::hover::animations_on()) {
+        if let Err(e) = self.visual.set_tile_hover(r, radius.unwrap_or(0.0), fill, rim, anim) {
             log::debug(&format!("hover failed: {e}"));
         }
     }
@@ -1394,7 +1441,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
             let _ = KillTimer(Some(self.hwnd()), TIMER_REST);
         }
-        let _ = self.visual.set_content_opacity(0.0);
+        let _ = self.visual.set_content_opacity(1.0);
         let _ = self.visual.set_bars(None);
         if let Err(e) = self.place(SizeClass::Expanded, true) {
             log::debug(&format!("expand failed: {e}"));
@@ -1403,7 +1450,9 @@ impl App {
         self.with_active(|p, ctx| p.on_open(ctx));
         self.redraw();
         self.look_at_wallpaper(false);
-        let _ = self.visual.fade_content(1.0, FADE_IN_MS, FADE_IN_DELAY_MS);
+        let (cw, _) = island_size_dip(&self.cfg.current.island, SizeClass::Expanded);
+        let s = self.monitor.scale;
+        let _ = self.visual.animate_expand(cw * s, s, crate::ui::hover::animations_on());
     }
 
     fn collapse(&mut self) {
@@ -1412,7 +1461,12 @@ impl App {
         if self.size != SizeClass::Expanded {
             return;
         }
+        let anim = crate::ui::hover::animations_on();
         self.end_tab_drag();
+        self.island_tabs.set_pressed(None, anim);
+        self.island_tabs.set_hover(None, self.monitor.scale, anim);
+        self.tile_pressed = false;
+        let _ = self.visual.set_tile_hover(None, 0.0, crate::config::Rgba(0, 0, 0, 0), crate::config::Rgba(0, 0, 0, 0), anim);
         self.dragging = None;
         self.bar_drag = None;
         self.glide = Default::default();
@@ -1428,7 +1482,9 @@ impl App {
             let _ = KillTimer(Some(self.hwnd()), TIMER_TICK);
         }
         let _ = self.visual.set_tab_dot(None, 0.0, self.cfg.current.active_theme().text, false);
-        let _ = self.visual.fade_content(0.0, FADE_OUT_MS, 0);
+        let (cw, _) = island_size_dip(&self.cfg.current.island, SizeClass::Expanded);
+        let s = self.monitor.scale;
+        let _ = self.visual.animate_collapse(cw * s, s, anim);
         self.with_active(|p, ctx| p.on_close(ctx));
         if let Err(e) = self.place(self.rest_size(), true) {
             log::debug(&format!("collapse failed: {e}"));
@@ -1498,13 +1554,21 @@ impl App {
         if idx == self.active {
             return;
         }
+        let dir = if idx > self.active { 1.0 } else { -1.0 };
+        let dragging_tab = matches!(self.tab_drag, Some((_, _, true)));
         self.with_active(|p, ctx| p.on_close(ctx));
         self.glide = Default::default();
         self.stop_glide();
-        self.tab_dot_animate = !matches!(self.tab_drag, Some((_, _, true)));
+        self.tab_dot_animate = !dragging_tab;
         self.active = idx;
         self.with_active(|p, ctx| p.on_open(ctx));
+        let _ = self.visual.set_tile_hover(None, 0.0, crate::config::Rgba(0, 0, 0, 0), crate::config::Rgba(0, 0, 0, 0), false);
         self.redraw();
+        if self.size == SizeClass::Expanded && !dragging_tab {
+            let (cw, ch) = island_size_dip(&self.cfg.current.island, SizeClass::Expanded);
+            let s = self.monitor.scale;
+            let _ = self.visual.slide_panel(dir, cw * s, ch * s, s, crate::ui::hover::animations_on());
+        }
     }
 
     /// Moves the pressed tab to the place under the pointer.
@@ -2254,9 +2318,11 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = self.dip_from_lparam(lparam);
+                let anim = crate::ui::hover::animations_on();
                 // A mouse may drag a tab; a finger swipes between them.
                 if self.size == SizeClass::Expanded && y < TAB_ROW_HEIGHT && !touch::from_finger() {
                     if let Some(Action::SelectTab(id)) = hit_test(&self.hits, x, y).map(|h| h.action.clone()) {
+                        self.island_tabs.set_pressed(Some(id), anim);
                         self.tab_drag = Some((id, x, false));
                         self.press = None;
                         self.touch = None;
@@ -2272,6 +2338,25 @@ impl App {
                     }
                     self.dragging = Some((h.rect, h.action.clone()));
                     self.drag_to(x, false);
+                } else if self.size == SizeClass::Expanded && y >= TAB_ROW_HEIGHT {
+                    if let Some((r, radius)) = self.hover.lit() {
+                        let s = self.monitor.scale;
+                        self.tile_pressed = true;
+                        let _ = self.visual.squeeze_tile_hover(2.0 * s, anim);
+                        let theme = self.cfg.current.active_theme();
+                        let is_light = (u16::from(theme.tint.0) + u16::from(theme.tint.1) + u16::from(theme.tint.2)) > 384;
+                        let bcol = if is_light {
+                            crate::config::Rgba(theme.text.0, theme.text.1, theme.text.2, 0x32)
+                        } else {
+                            crate::config::Rgba(0xFF, 0xFF, 0xFF, 0x42)
+                        };
+                        let r_px = RectF { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
+                        if self.visual.spawn_tile_bloom(r_px, radius * s, (x * s, y * s), bcol, anim) {
+                            unsafe {
+                                SetTimer(Some(self.hwnd()), TIMER_BLOOM_GC, BLOOM_GC_MS, None);
+                            }
+                        }
+                    }
                 }
                 self.press = hit_test(&self.hits, x, y).and_then(|h| drag_out(&h.action)).map(|a| (x, y, a));
                 if self.dragging.is_none() && self.size == SizeClass::Expanded && self.with_active(|p, ctx| p.on_press(x, y, ctx)) {
@@ -2544,6 +2629,11 @@ impl App {
             }
             // Taken away (another window came up): no button-up follows.
             WM_CAPTURECHANGED => {
+                let anim = crate::ui::hover::animations_on();
+                self.island_tabs.set_pressed(None, anim);
+                if std::mem::take(&mut self.tile_pressed) {
+                    let _ = self.visual.squeeze_tile_hover(0.0, anim);
+                }
                 self.end_tab_drag();
                 if std::mem::take(&mut self.pressed_in) && self.with_active(|p, ctx| p.on_press_end(false, ctx)) {
                     self.redraw();
@@ -2592,10 +2682,23 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
+                let anim = crate::ui::hover::animations_on();
                 self.tracking_leave = false;
+                self.island_tabs.set_pressed(None, anim);
+                if std::mem::take(&mut self.tile_pressed) {
+                    let _ = self.visual.squeeze_tile_hover(0.0, anim);
+                }
                 self.hover.set_pointer(None);
                 self.apply_hover();
                 self.schedule_collapse();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TIMER_BLOOM_GC => {
+                if !self.visual.sweep_blooms() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd()), TIMER_BLOOM_GC);
+                    }
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == TIMER_COLLAPSE => {
@@ -2660,6 +2763,11 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                let anim = crate::ui::hover::animations_on();
+                self.island_tabs.set_pressed(None, anim);
+                if std::mem::take(&mut self.tile_pressed) {
+                    let _ = self.visual.squeeze_tile_hover(0.0, anim);
+                }
                 if self.tab_drag.is_some() {
                     // Saved before letting go, as with sliders below.
                     let moved = self.end_tab_drag();

@@ -14,14 +14,16 @@
 //! Size, offset and corner radius are animated by the compositor itself
 //! (spring animations), so the app does no per-frame work.
 
+use std::time::{Duration, Instant};
+
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::Foundation::{IReference, TimeSpan, TypedEventHandler};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     AnimationIterationBehavior, CompositionBatchTypes, CompositionBorderMode, CompositionBrush, CompositionClip, CompositionDrawingSurface,
-    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch, Compositor, ContainerVisual,
-    ShapeVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation,
+    CompositionObject, CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch, Compositor,
+    ContainerVisual, ShapeVisual, SpriteVisual, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation, Visual,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
@@ -61,6 +63,20 @@ pub struct IslandVisual {
     above: ContainerVisual,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    /// Expand/collapse motion stage inside `island` (pinned to `anchor.at - island.Offset`).
+    stage: ContainerVisual,
+    /// Top tab bar GPU sprites layer (stays stationary during horizontal tab-switch slides).
+    tabs_layer: ContainerVisual,
+    /// Panel body motion stage inside `stage` (performs directional X slide on tab switch).
+    panel_stage: ContainerVisual,
+    /// Gliding glass tile highlight + 1px specular border + Squeeze inside `panel_stage`.
+    tile_hl: ShapeVisual,
+    tile_hl_geo: CompositionRoundedRectangleGeometry,
+    tile_hl_shape: CompositionSpriteShape,
+    tile_hl_rect: Option<(crate::layout::RectF, f32)>,
+    /// Radial click blooms clipped inside pressed tiles/buttons.
+    bloom_layer: ContainerVisual,
+    blooms: Vec<(Visual, Instant)>,
     content: SpriteVisual,
     /// The glass highlight under the hovered taskbar icon.
     hl: SpriteVisual,
@@ -272,6 +288,10 @@ impl IslandVisual {
         tint.SetRelativeSizeAdjustment(full)?;
         tint.SetBorderMode(CompositionBorderMode::Soft)?;
         let content = c.CreateSpriteVisual()?;
+        let stage = c.CreateContainerVisual()?;
+        let panel_stage = c.CreateContainerVisual()?;
+        let tabs_layer = c.CreateContainerVisual()?;
+
         let hl_layer = c.CreateContainerVisual()?;
         let hl = c.CreateSpriteVisual()?;
         hl.SetOpacity(0.0)?;
@@ -282,14 +302,31 @@ impl IslandVisual {
         follow.SetReferenceParameter(&HSTRING::from("hl"), &hl)?;
         hl_geo.StartAnimation(&HSTRING::from("Size"), &follow)?;
         hl_layer.Children()?.InsertAtTop(&hl)?;
+
+        let tile_hl = c.CreateShapeVisual()?;
+        tile_hl.SetSize(Vector2 { x: 2400.0, y: 1600.0 })?;
+        tile_hl.SetBorderMode(CompositionBorderMode::Soft)?;
+        tile_hl.SetOpacity(0.0)?;
+        let tile_hl_geo = c.CreateRoundedRectangleGeometry()?;
+        let tile_hl_shape = c.CreateSpriteShapeWithGeometry(&tile_hl_geo)?;
+        tile_hl_shape.SetStrokeThickness(1.0)?;
+        tile_hl.Shapes()?.Append(&tile_hl_shape)?;
+
+        let bloom_layer = c.CreateContainerVisual()?;
+
         let kids = island.Children()?;
         kids.InsertAtTop(&backdrop)?;
         kids.InsertAtTop(&tint)?;
-        kids.InsertAtTop(&hl_layer)?;
-        kids.InsertAtTop(&content)?;
+        kids.InsertAtTop(&stage)?;
+
+        let pkids = panel_stage.Children()?;
+        pkids.InsertAtTop(&hl_layer)?;
+        pkids.InsertAtTop(&tile_hl)?;
+        pkids.InsertAtTop(&bloom_layer)?;
+        pkids.InsertAtTop(&content)?;
         let bars = c.CreateContainerVisual()?;
         bars.SetIsVisible(false)?;
-        kids.InsertAtTop(&bars)?;
+        pkids.InsertAtTop(&bars)?;
         // The scrollbar lies over the content, in the content's frame.
         let bar_layer = c.CreateContainerVisual()?;
         let bar = c.CreateSpriteVisual()?;
@@ -300,6 +337,8 @@ impl IslandVisual {
         follow_bar.SetReferenceParameter(&HSTRING::from("bar"), &bar)?;
         bar_geo.StartAnimation(&HSTRING::from("Size"), &follow_bar)?;
         bar_layer.Children()?.InsertAtTop(&bar)?;
+        pkids.InsertAtTop(&bar_layer)?;
+
         let tab_dot = c.CreateSpriteVisual()?;
         tab_dot.SetOpacity(0.0)?;
         let tab_dot_geo = c.CreateRoundedRectangleGeometry()?;
@@ -307,8 +346,11 @@ impl IslandVisual {
         let follow_dot = c.CreateExpressionAnimationWithExpression(&HSTRING::from("dot.Size"))?;
         follow_dot.SetReferenceParameter(&HSTRING::from("dot"), &tab_dot)?;
         tab_dot_geo.StartAnimation(&HSTRING::from("Size"), &follow_dot)?;
-        bar_layer.Children()?.InsertAtTop(&tab_dot)?;
-        kids.InsertAtTop(&bar_layer)?;
+
+        let skids = stage.Children()?;
+        skids.InsertAtTop(&panel_stage)?;
+        skids.InsertAtTop(&tabs_layer)?;
+        skids.InsertAtTop(&tab_dot)?;
 
         let surface = dev.create_surface(1.0, 1.0)?;
         let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
@@ -348,9 +390,7 @@ impl IslandVisual {
         let pin = c.CreateExpressionAnimationWithExpression(&HSTRING::from("anchor.at - island.Offset"))?;
         pin.SetReferenceParameter(&HSTRING::from("island"), &island)?;
         pin.SetReferenceParameter(&HSTRING::from("anchor"), &anchor)?;
-        content.StartAnimation(&HSTRING::from("Offset"), &pin)?;
-        hl_layer.StartAnimation(&HSTRING::from("Offset"), &pin)?;
-        bar_layer.StartAnimation(&HSTRING::from("Offset"), &pin)?;
+        stage.StartAnimation(&HSTRING::from("Offset"), &pin)?;
 
         Ok(Self {
             _target: target,
@@ -365,6 +405,15 @@ impl IslandVisual {
             above,
             backdrop,
             tint,
+            stage,
+            tabs_layer,
+            panel_stage,
+            tile_hl,
+            tile_hl_geo,
+            tile_hl_shape,
+            tile_hl_rect: None,
+            bloom_layer,
+            blooms: Vec::new(),
             content,
             hl,
             hl_geo,
@@ -398,8 +447,200 @@ impl IslandVisual {
         &self.above
     }
 
+    /// Top tab bar GPU sprite layer inside `stage` (does not slide horizontally on tab switch).
+    pub fn tabs_layer(&self) -> &ContainerVisual {
+        &self.tabs_layer
+    }
+
     pub fn compositor(&self) -> &Compositor {
         &self.dev_compositor
+    }
+
+    /// Organic expand entrance on `stage` (0.94x -> 1.0x top-centered scale + soft drop-in + fade).
+    pub fn animate_expand(&self, width_px: f32, scale_dpi: f32, animate: bool) -> Result<()> {
+        use crate::taskbar::motion::{Spring, fade as mfade, go, put, scale as mscale};
+        self.stage.SetCenterPoint(Vector3 { x: width_px / 2.0, y: 0.0, z: 0.0 })?;
+        let sv: Visual = self.stage.cast()?;
+        let pv: Visual = self.panel_stage.cast()?;
+        let pobj: CompositionObject = self.panel_stage.cast()?;
+        // Reset panel_stage in case a previous tab slide was mid-flight.
+        put(&pobj, "Offset.X", 0.0)?;
+        mscale(&pv, None, 1.0, None, Duration::ZERO)?;
+        mfade(&pv, None, 1.0, Duration::from_millis(1), Duration::ZERO)?;
+        if !animate {
+            mscale(&sv, None, 1.0, None, Duration::ZERO)?;
+            put(&pobj, "Offset.Y", 0.0)?;
+            mfade(&sv, None, 1.0, Duration::from_millis(1), Duration::ZERO)?;
+            return Ok(());
+        }
+        let sp = Some(Spring::new(18.0 / self.pace, 0.80));
+        mscale(&sv, Some(0.94), 1.0, sp, Duration::ZERO)?;
+        go(&pobj, "Offset.Y", Some(-10.0 * scale_dpi), 0.0, sp, Duration::ZERO)?;
+        mfade(&sv, Some(0.0), 1.0, Duration::from_millis((150.0 * self.pace) as u64), Duration::from_millis((25.0 * self.pace) as u64))
+    }
+
+    /// Crisp critically-damped collapse exit on `stage`.
+    pub fn animate_collapse(&self, width_px: f32, scale_dpi: f32, animate: bool) -> Result<()> {
+        use crate::taskbar::motion::{Spring, fade as mfade, go, scale as mscale};
+        self.stage.SetCenterPoint(Vector3 { x: width_px / 2.0, y: 0.0, z: 0.0 })?;
+        let sv: Visual = self.stage.cast()?;
+        let pobj: CompositionObject = self.panel_stage.cast()?;
+        if !animate {
+            return mfade(&sv, None, 0.0, Duration::from_millis(1), Duration::ZERO);
+        }
+        let sp = Some(Spring::new(22.0 / self.pace, 1.0));
+        mscale(&sv, None, 0.96, sp, Duration::ZERO)?;
+        go(&pobj, "Offset.Y", None, -6.0 * scale_dpi, sp, Duration::ZERO)?;
+        mfade(&sv, None, 0.0, Duration::from_millis((85.0 * self.pace) as u64), Duration::ZERO)
+    }
+
+    /// Restores `stage` and `panel_stage` to neutral transforms (for closed pill / clock / music).
+    pub fn reset_stage(&self) -> Result<()> {
+        use crate::taskbar::motion::{fade as mfade, put, scale as mscale};
+        let sv: Visual = self.stage.cast()?;
+        let pv: Visual = self.panel_stage.cast()?;
+        let pobj: CompositionObject = self.panel_stage.cast()?;
+        mscale(&sv, None, 1.0, None, Duration::ZERO)?;
+        mfade(&sv, None, 1.0, Duration::from_millis(1), Duration::ZERO)?;
+        put(&pobj, "Offset.X", 0.0)?;
+        put(&pobj, "Offset.Y", 0.0)?;
+        mscale(&pv, None, 1.0, None, Duration::ZERO)?;
+        mfade(&pv, None, 1.0, Duration::from_millis(1), Duration::ZERO)
+    }
+
+    /// Subtle drop-in + scale pop when a Dynamic Island popup (volume/brightness/caps/num) opens.
+    pub fn animate_popup_in(&self, width_px: f32, scale_dpi: f32, animate: bool) -> Result<()> {
+        use crate::taskbar::motion::{Spring, fade as mfade, go, put, scale as mscale};
+        self.stage.SetCenterPoint(Vector3 { x: width_px / 2.0, y: 0.0, z: 0.0 })?;
+        let sv: Visual = self.stage.cast()?;
+        let pobj: CompositionObject = self.panel_stage.cast()?;
+        put(&pobj, "Offset.X", 0.0)?;
+        if !animate {
+            return self.reset_stage();
+        }
+        let sp = Some(Spring::new(21.0 / self.pace, 0.80));
+        mscale(&sv, Some(0.95), 1.0, sp, Duration::ZERO)?;
+        go(&pobj, "Offset.Y", Some(-6.0 * scale_dpi), 0.0, sp, Duration::ZERO)?;
+        mfade(&sv, Some(0.0), 1.0, Duration::from_millis((110.0 * self.pace) as u64), Duration::ZERO)
+    }
+
+    /// Directional inertia slide + fade on `panel_stage` when switching tabs (`dir`: +1 right, -1 left).
+    pub fn slide_panel(&self, dir: f32, width_px: f32, height_px: f32, scale_dpi: f32, animate: bool) -> Result<()> {
+        use crate::taskbar::motion::{Spring, fade as mfade, go, scale as mscale};
+        self.panel_stage.SetCenterPoint(Vector3 { x: width_px / 2.0, y: height_px / 2.0, z: 0.0 })?;
+        let pv: Visual = self.panel_stage.cast()?;
+        let pobj: CompositionObject = self.panel_stage.cast()?;
+        if !animate {
+            return self.reset_stage();
+        }
+        let sp = Some(Spring::new(22.0 / self.pace, 0.86));
+        go(&pobj, "Offset.X", Some(dir * 22.0 * scale_dpi), 0.0, sp, Duration::ZERO)?;
+        mscale(&pv, Some(0.985), 1.0, Some(Spring::new(22.0 / self.pace, 0.92)), Duration::ZERO)?;
+        mfade(&pv, Some(0.30), 1.0, Duration::from_millis((130.0 * self.pace) as u64), Duration::ZERO)
+    }
+
+    /// Gliding glass highlight with 1px specular border for tiles/buttons/rows inside panels.
+    pub fn set_tile_hover(&mut self, r: Option<crate::layout::RectF>, radius: f32, fill: Rgba, rim: Rgba, animate: bool) -> Result<()> {
+        use crate::taskbar::motion::{Spring, fade as mfade, go, put};
+        let c = &self.dev_compositor;
+        let tv: Visual = self.tile_hl.cast()?;
+        let Some(r) = r else {
+            if self.tile_hl_rect.take().is_some() {
+                let ms = if animate { (110.0 * self.pace) as u64 } else { 1 };
+                mfade(&tv, None, 0.0, Duration::from_millis(ms), Duration::ZERO)?;
+            }
+            return Ok(());
+        };
+        self.tile_hl_shape.SetFillBrush(&c.CreateColorBrushWithColor(color(fill))?)?;
+        self.tile_hl_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(color(rim))?)?;
+        let prev = self.tile_hl_rect.replace((r, radius));
+        let near = prev.is_some_and(|(a, _)| {
+            let (ax, ay) = (a.x + a.w / 2.0, a.y + a.h / 2.0);
+            let (bx, by) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let dist = (ax - bx).hypot(ay - by);
+            dist < r.w.max(r.h).max(a.w.max(a.h)) * 2.35
+        });
+        let a = crate::layout::RectF { x: r.x + 0.5, y: r.y + 0.5, w: (r.w - 1.0).max(1.0), h: (r.h - 1.0).max(1.0) };
+        let q = (radius - 0.5).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        let obj: CompositionObject = self.tile_hl_geo.cast()?;
+        if animate && near {
+            let sp = Some(Spring::new(24.0 / self.pace, 0.84));
+            go(&obj, "Offset.X", None, a.x, sp, Duration::ZERO)?;
+            go(&obj, "Offset.Y", None, a.y, sp, Duration::ZERO)?;
+            go(&obj, "Size.X", None, a.w, sp, Duration::ZERO)?;
+            go(&obj, "Size.Y", None, a.h, sp, Duration::ZERO)?;
+            go(&obj, "CornerRadius.X", None, q, sp, Duration::ZERO)?;
+            go(&obj, "CornerRadius.Y", None, q, sp, Duration::ZERO)?;
+        } else {
+            self.tile_hl_geo.SetOffset(Vector2 { x: a.x, y: a.y })?;
+            self.tile_hl_geo.SetSize(Vector2 { x: a.w, y: a.h })?;
+            self.tile_hl_geo.SetCornerRadius(Vector2 { x: q, y: q })?;
+            put(&obj, "Offset.X", a.x)?;
+            put(&obj, "Offset.Y", a.y)?;
+            put(&obj, "Size.X", a.w)?;
+            put(&obj, "Size.Y", a.h)?;
+            put(&obj, "CornerRadius.X", q)?;
+            put(&obj, "CornerRadius.Y", q)?;
+        }
+        if prev.is_none() {
+            let ms = if animate { (90.0 * self.pace) as u64 } else { 1 };
+            mfade(&tv, None, 1.0, Duration::from_millis(ms), Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    /// Tactile squeeze on the hovered tile/button highlight (`inset_px > 0` pressed, `0` released).
+    pub fn squeeze_tile_hover(&self, inset_px: f32, animate: bool) -> Result<()> {
+        use crate::taskbar::motion::{Spring, go};
+        let Some((r, radius)) = self.tile_hl_rect else { return Ok(()) };
+        if !animate {
+            return Ok(());
+        }
+        let d = 0.5 + inset_px;
+        let a = crate::layout::RectF { x: r.x + d, y: r.y + d, w: (r.w - 2.0 * d).max(1.0), h: (r.h - 2.0 * d).max(1.0) };
+        let q = (radius - d).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        let sp = if inset_px > 0.0 {
+            Some(Spring::new(32.0 / self.pace, 1.0))
+        } else {
+            Some(Spring::new(25.0 / self.pace, 0.52))
+        };
+        let obj: CompositionObject = self.tile_hl_geo.cast()?;
+        go(&obj, "Offset.X", None, a.x, sp, Duration::ZERO)?;
+        go(&obj, "Offset.Y", None, a.y, sp, Duration::ZERO)?;
+        go(&obj, "Size.X", None, a.w, sp, Duration::ZERO)?;
+        go(&obj, "Size.Y", None, a.h, sp, Duration::ZERO)?;
+        go(&obj, "CornerRadius.X", None, q, sp, Duration::ZERO)?;
+        go(&obj, "CornerRadius.Y", None, q, sp, Duration::ZERO)
+    }
+
+    /// Spawns a radial click bloom inside `r_px` at `at_px` (`panel_stage` physical px).
+    pub fn spawn_tile_bloom(&mut self, r_px: crate::layout::RectF, radius_px: f32, at_px: (f32, f32), col: Rgba, animate: bool) -> bool {
+        self.sweep_blooms();
+        if !animate {
+            return false;
+        }
+        let dur = Duration::from_millis((400.0 * self.pace) as u64);
+        if let Ok(spot) = crate::taskbar::motion::bloom(&self.dev_compositor, r_px, radius_px, at_px, col, dur)
+            && self.bloom_layer.Children().and_then(|k| k.InsertAtTop(&spot)).is_ok()
+            && let Ok(vis) = spot.cast::<Visual>()
+        {
+            self.blooms.push((vis, Instant::now() + dur + Duration::from_millis(40)));
+            return true;
+        }
+        false
+    }
+
+    pub fn sweep_blooms(&mut self) -> bool {
+        let now = Instant::now();
+        self.blooms.retain(|(v, until)| {
+            if now >= *until {
+                let _ = self.bloom_layer.Children().and_then(|c| c.Remove(v));
+                false
+            } else {
+                true
+            }
+        });
+        !self.blooms.is_empty()
     }
 
     /// Makes its animations take `pace` times as long (1 is the usual).
@@ -822,7 +1063,7 @@ impl IslandVisual {
     }
 
     /// Moves the active tab indicator dot to `r` (physical px, from the content's
-    /// corner), springing smoothly via the compositor at native display refresh rate.
+    /// corner), springing with a liquid droplet horizontal stretch on tab switch.
     pub fn set_tab_dot(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba, animate: bool) -> Result<()> {
         let c = &self.dev_compositor;
         let Some(r) = r else {
@@ -834,14 +1075,27 @@ impl IslandVisual {
         };
         self.tab_dot.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
         self.tab_dot_geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+        self.tab_dot.SetCenterPoint(Vector3 { x: r.w / 2.0, y: r.h / 2.0, z: 0.0 })?;
         let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
         let size = Vector2 { x: r.w, y: r.h };
         if self.tab_dot_on && animate {
-            self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off)?)?;
-            self.tab_dot.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &spring3_tuned(c, self.pace, 0.74, 520_000, off)?)?;
+            self.tab_dot.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
+            // Liquid droplet stretch mid-flight: 1.0 -> 2.8 -> 0.92 -> 1.0 around center.
+            let stretch = c.CreateScalarKeyFrameAnimation()?;
+            let ease_out = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.2, y: 0.8 }, Vector2 { x: 0.4, y: 1.0 })?;
+            let ease_in = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.4, y: 0.0 }, Vector2 { x: 0.6, y: 1.0 })?;
+            stretch.InsertKeyFrame(0.0, 1.0)?;
+            stretch.InsertKeyFrameWithEasingFunction(0.32, 2.8, &ease_out)?;
+            stretch.InsertKeyFrameWithEasingFunction(0.74, 0.90, &ease_in)?;
+            stretch.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease_out)?;
+            stretch.SetDuration(TimeSpan { duration: ((240.0 * self.pace) as i64).max(1) * 10_000 })?;
+            let obj: CompositionObject = self.tab_dot.cast()?;
+            obj.StartAnimation(&HSTRING::from("Scale.X"), &stretch)?;
         } else {
             self.tab_dot.SetOffset(off)?;
             self.tab_dot.SetSize(size)?;
+            self.tab_dot.SetScale(Vector3 { x: 1.0, y: 1.0, z: 1.0 })?;
             self.tab_dot.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
             self.tab_dot.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
             self.tab_dot.SetOpacity(1.0)?;

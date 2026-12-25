@@ -413,6 +413,9 @@ pub struct Bar {
     pub appbar: Option<RectI>,
     /// Where the window is (physical px); longer than `dock` while it shrinks.
     pub rect: RectI,
+    /// Last `visual_hwnd` rect while `Place::Out`; `None` while tucked/gone so
+    /// emerging from a screen-wide bottom strip never triggers `shift_origin`.
+    vis_rect: Option<RectI>,
     /// Where the window was when its parts were laid out: `hits` count from
     /// there, also while the dock is tucked and the window only a strip.
     laid: RectI,
@@ -654,6 +657,7 @@ impl Bar {
             area,
             appbar: None,
             rect: first,
+            vis_rect: None,
             laid: first,
             dock: None,
             rest: None,
@@ -788,12 +792,16 @@ impl Bar {
     /// strip and the visual window hides.
     fn set_window(&mut self, r: RectI) -> Result<()> {
         let place = self.hiding.place();
-        let old_vr = self.visual_rect(self.rect);
         let vr = self.visual_rect(r);
         let r = if place == Place::Tucked { hide::strip_rect(r, self.monitor.rect, STRIP_PX, self.side) } else { r };
         self.rect = r;
         if place == Place::Out {
-            self.sprites.shift_origin((old_vr.left - vr.left) as f32, (old_vr.top - vr.top) as f32);
+            if let Some(old_vr) = self.vis_rect {
+                self.sprites.shift_origin((old_vr.left - vr.left) as f32, (old_vr.top - vr.top) as f32);
+            }
+            self.vis_rect = Some(vr);
+        } else {
+            self.vis_rect = None;
         }
         let show_in = if place == Place::Gone { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
         let show_vis = if place == Place::Out { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };

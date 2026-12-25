@@ -5,7 +5,19 @@ use crate::layout::RectF;
 use crate::panels::PanelId;
 use crate::ui::hit::{Action, HitRegion};
 use crate::config::Rgba;
-use crate::ui::painter::{Align, Painter, TextStyle};
+use std::collections::HashMap;
+use std::time::Duration;
+
+use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::UI::Composition::{
+    CompositionBorderMode, CompositionDrawingSurface, CompositionObject, CompositionStretch, Compositor, ContainerVisual, SpriteVisual, Visual,
+};
+use windows::core::Interface;
+
+use crate::config::Theme;
+use crate::render::device::RenderDevice;
+use crate::taskbar::motion::{Spring, fade, glide, go, scale as mscale};
+use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
 
 pub const TAB_ROW_HEIGHT: f32 = 40.0;
 const TAB_SIZE: f32 = 32.0;
@@ -108,6 +120,234 @@ pub fn dot_rect(full: RectF, tabs: usize, index: usize) -> RectF {
     let y = full.y + (TAB_ROW_HEIGHT - TAB_SIZE) / 2.0 + 4.0;
     let center = left + (index as f32 + 0.5) * step;
     RectF { x: center - 2.0, y: y + TAB_SIZE - 6.0, w: 4.0, h: 4.0 }
+}
+
+/// Computes tab icon slots & hit regions without painting icons onto `content`
+/// (the GPU compositor `IslandTabs` layer renders and animates them independently).
+pub fn layout_tabs(full: RectF, order: &[PanelId], hits: &mut Vec<HitRegion>) -> (Vec<(PanelId, RectF)>, RectF) {
+    let (mut x, step) = row(full, order.len());
+    let y = full.y + (TAB_ROW_HEIGHT - TAB_SIZE) / 2.0 + 4.0;
+    let mut slots = Vec::with_capacity(order.len());
+    for &id in order {
+        let r = RectF { x, y, w: step, h: TAB_SIZE };
+        let icon = RectF { h: TAB_SIZE - 6.0, ..r };
+        slots.push((id, icon));
+        hits.push(HitRegion { rect: r, action: Action::SelectTab(id), drag: false });
+        x += step;
+    }
+    let area = RectF {
+        x: full.x + PANEL_INSET,
+        y: full.y + TAB_ROW_HEIGHT + 6.0,
+        w: full.w - 2.0 * PANEL_INSET,
+        h: full.h - TAB_ROW_HEIGHT - 6.0 - PANEL_INSET,
+    };
+    (slots, area)
+}
+
+const TAB_HOVER_SCALE: f32 = 1.18;
+const TAB_HOVER_LIFT_DIP: f32 = 1.5;
+const TAB_PRESS_SCALE: f32 = 0.86;
+const TAB_INACTIVE_OPACITY: f32 = 0.58;
+
+struct TabSprite {
+    holder: ContainerVisual,
+    inner: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    rect_px: RectF,
+    color: Rgba,
+    scale_bits: u32,
+}
+
+/// GPU-composited top tab icon row for the expanded Dynamic Island.
+/// Stays stationary during horizontal panel-body slides, glides smoothly on
+/// drag-reorder, lifts/scales cleanly on hover (no gray backdrop box), and
+/// squashes/bounces on click.
+pub struct IslandTabs {
+    c: Compositor,
+    layer: ContainerVisual,
+    items: HashMap<PanelId, TabSprite>,
+    hovered: Option<PanelId>,
+    pressed: Option<PanelId>,
+    active: Option<PanelId>,
+    visible: bool,
+    first_sync: bool,
+}
+
+impl IslandTabs {
+    pub fn new(c: &Compositor, layer: &ContainerVisual) -> Self {
+        let _ = layer.SetIsVisible(false);
+        Self {
+            c: c.clone(),
+            layer: layer.clone(),
+            items: HashMap::new(),
+            hovered: None,
+            pressed: None,
+            active: None,
+            visible: false,
+            first_sync: true,
+        }
+    }
+
+    pub fn set_visible(&mut self, on: bool) {
+        if self.visible != on {
+            self.visible = on;
+            let _ = self.layer.SetIsVisible(on);
+        }
+        if !on {
+            self.hovered = None;
+            self.pressed = None;
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        dev: &RenderDevice,
+        text: &TextCache,
+        theme: &Theme,
+        scale_dpi: f32,
+        active: PanelId,
+        slots: &[(PanelId, RectF)],
+        animate: bool,
+    ) {
+        self.active = Some(active);
+        let first = self.first_sync;
+        let Ok(kids) = self.layer.Children() else { return };
+        let mut old = std::mem::take(&mut self.items);
+        let follow = animate.then_some(Spring::new(22.0, 0.82));
+        let scale_bits = scale_dpi.to_bits();
+
+        for &(id, slot_dip) in slots {
+            let r_px = RectF {
+                x: slot_dip.x * scale_dpi,
+                y: slot_dip.y * scale_dpi,
+                w: slot_dip.w * scale_dpi,
+                h: slot_dip.h * scale_dpi,
+            };
+            let existing = old.remove(&id);
+            let fresh = existing.is_none();
+            let mut sp = match existing {
+                Some(sp) => sp,
+                None => {
+                    let Ok(holder) = self.c.CreateContainerVisual() else { continue };
+                    let Ok(inner) = self.c.CreateSpriteVisual() else { continue };
+                    let _ = inner.SetBorderMode(CompositionBorderMode::Soft);
+                    let _ = holder.Children().and_then(|k| k.InsertAtTop(&inner));
+                    let _ = kids.InsertAtTop(&holder);
+                    let Ok(surf) = dev.create_surface((r_px.w * 2.0).ceil().max(1.0), (r_px.h * 2.0).ceil().max(1.0)) else { continue };
+                    if let Ok(brush) = self.c.CreateSurfaceBrushWithSurface(&surf) {
+                        let _ = brush.SetStretch(CompositionStretch::Fill);
+                        let _ = inner.SetBrush(&brush);
+                    }
+                    TabSprite { holder, inner, surface: surf, rect_px: RectF::default(), color: Rgba(0, 0, 0, 0), scale_bits: 0 }
+                }
+            };
+
+            let size_changed = (sp.rect_px.w - r_px.w).abs() > 0.5 || (sp.rect_px.h - r_px.h).abs() > 0.5;
+            if fresh || size_changed || sp.color != theme.text || sp.scale_bits != scale_bits {
+                if fresh || size_changed {
+                    if let Ok(surf) = dev.create_surface((r_px.w * 2.0).ceil().max(1.0), (r_px.h * 2.0).ceil().max(1.0))
+                        && let Ok(brush) = self.c.CreateSurfaceBrushWithSurface(&surf)
+                    {
+                        let _ = brush.SetStretch(CompositionStretch::Fill);
+                        let _ = sp.inner.SetBrush(&brush);
+                        sp.surface = surf;
+                    }
+                    let _ = sp.holder.SetSize(Vector2 { x: r_px.w, y: r_px.h });
+                    let _ = sp.inner.SetSize(Vector2 { x: r_px.w, y: r_px.h });
+                    let cp = Vector3 { x: r_px.w / 2.0, y: r_px.h / 2.0, z: 0.0 };
+                    let _ = sp.holder.SetCenterPoint(cp);
+                    let _ = sp.inner.SetCenterPoint(cp);
+                }
+                let col = theme.text;
+                let local = RectF { x: 0.0, y: 0.0, w: slot_dip.w, h: slot_dip.h };
+                let _ = draw_on(&sp.surface, &dev.dwrite, text, theme, scale_dpi * 2.0, |p| {
+                    p.icon(id.glyph(), local, 15.0, col);
+                });
+                sp.color = col;
+                sp.scale_bits = scale_bits;
+            }
+
+            let moved = (sp.rect_px.x - r_px.x).abs() > 0.25 || (sp.rect_px.y - r_px.y).abs() > 0.25;
+            if fresh || moved {
+                if let Ok(hv) = sp.holder.cast::<Visual>() {
+                    let sp_glide = if fresh || first { None } else { follow };
+                    let _ = glide(&hv, r_px.x, r_px.y, sp_glide);
+                }
+                sp.rect_px = r_px;
+            }
+
+            let bright = id == active || self.hovered == Some(id);
+            let target_op = if bright { 1.0 } else { TAB_INACTIVE_OPACITY };
+            if let Ok(iv) = sp.inner.cast::<Visual>() {
+                let dur = if fresh || !animate { Duration::from_millis(1) } else { Duration::from_millis(110) };
+                let _ = fade(&iv, None, target_op, dur, Duration::ZERO);
+            }
+
+            self.items.insert(id, sp);
+        }
+
+        for (_, sp) in old {
+            let _ = kids.Remove(&sp.holder);
+        }
+        self.first_sync = false;
+    }
+
+    pub fn set_hover(&mut self, id: Option<PanelId>, scale_dpi: f32, animate: bool) {
+        if self.hovered == id {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.hovered, id);
+        let up_sp = animate.then_some(Spring::new(28.0, 0.82));
+        let dn_sp = animate.then_some(Spring::new(22.0, 0.84));
+        if let Some(old) = prev
+            && let Some(sp) = self.items.get(&old)
+        {
+            if let Ok(hv) = sp.holder.cast::<Visual>() {
+                let _ = mscale(&hv, None, 1.0, dn_sp, Duration::ZERO);
+            }
+            if let Ok(obj) = sp.inner.cast::<CompositionObject>() {
+                let _ = go(&obj, "Offset.Y", None, 0.0, dn_sp, Duration::ZERO);
+            }
+            if let Ok(iv) = sp.inner.cast::<Visual>() {
+                let op = if self.active == Some(old) { 1.0 } else { TAB_INACTIVE_OPACITY };
+                let _ = fade(&iv, None, op, Duration::from_millis(if animate { 110 } else { 1 }), Duration::ZERO);
+            }
+        }
+        if let Some(new_id) = id
+            && let Some(sp) = self.items.get(&new_id)
+        {
+            if let Ok(hv) = sp.holder.cast::<Visual>() {
+                let _ = mscale(&hv, None, TAB_HOVER_SCALE, up_sp, Duration::ZERO);
+            }
+            if let Ok(obj) = sp.inner.cast::<CompositionObject>() {
+                let _ = go(&obj, "Offset.Y", None, -TAB_HOVER_LIFT_DIP * scale_dpi, up_sp, Duration::ZERO);
+            }
+            if let Ok(iv) = sp.inner.cast::<Visual>() {
+                let _ = fade(&iv, None, 1.0, Duration::from_millis(if animate { 80 } else { 1 }), Duration::ZERO);
+            }
+        }
+    }
+
+    pub fn set_pressed(&mut self, id: Option<PanelId>, animate: bool) {
+        if self.pressed == id {
+            return;
+        }
+        let prev = self.pressed.take();
+        if let Some(old) = prev
+            && let Some(sp) = self.items.get(&old)
+            && let Ok(iv) = sp.inner.cast::<Visual>()
+        {
+            let _ = mscale(&iv, None, 1.0, animate.then_some(Spring::new(25.0, 0.45)), Duration::ZERO);
+        }
+        if let Some(new_id) = id {
+            self.pressed = Some(new_id);
+            if let Some(sp) = self.items.get(&new_id)
+                && let Ok(iv) = sp.inner.cast::<Visual>()
+            {
+                let _ = mscale(&iv, None, TAB_PRESS_SCALE, animate.then_some(Spring::new(32.0, 1.0)), Duration::ZERO);
+            }
+        }
+    }
 }
 
 pub fn draw_tabs(p: &mut Painter, full: RectF, order: &[PanelId], active: PanelId, marker: Option<Marker>, draw_dot: bool, hits: &mut Vec<HitRegion>) -> RectF {
