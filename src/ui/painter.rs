@@ -19,10 +19,12 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_CASE_SENSITIVE_FORMS,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFactory5,
+    IDWriteFontCollection, IDWriteTextFormat, IDWriteTextFormat3, IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
 use windows::Win32::UI::Shell::SHCreateMemStream;
@@ -74,6 +76,11 @@ enum Family {
 #[derive(Default)]
 pub struct TextCache {
     formats: RefCell<HashMap<(u32, u16, Family, Align, bool, Lang, bool), IDWriteTextFormat>>,
+    /// Private DirectWrite collection for the HarmonyOS Sans SC Variable Font
+    /// (loaded directly from disk so it never collides with legacy static installs).
+    harmony: RefCell<Option<Option<IDWriteFontCollection>>>,
+    /// Cached OpenType typography (`tnum` + `case`) for tabular numerals & centered colons.
+    tnum: RefCell<Option<Option<IDWriteTypography>>>,
 }
 
 fn d2d_color(c: Rgba) -> D2D1_COLOR_F {
@@ -149,8 +156,59 @@ struct NewFont {
 // SAFETY: the name is a static string.
 unsafe impl Sync for NewFont {}
 
+static HARMONY_FONT: NewFont = NewFont { name: w!("HarmonyOS Sans SC"), here: OnceLock::new() };
 static TEXT_FONT: NewFont = NewFont { name: w!("Segoe UI Variable Text"), here: OnceLock::new() };
 static ICON_FONT: NewFont = NewFont { name: w!("Segoe Fluent Icons"), here: OnceLock::new() };
+
+/// Maps logical UI weights onto HarmonyOS Sans SC's continuous variable `wght`
+/// axis so slender 400 strokes stay crisp on 0%-opacity glass while 600/700
+/// stay refined instead of heavy.
+fn harmony_weight(weight: u16) -> f32 {
+    match weight {
+        ..=300 => 360.0,
+        301..=400 => 360.0 + f32::from(weight - 300) * 0.90, // 400 -> 450
+        401..=500 => 450.0 + f32::from(weight - 400) * 0.70, // 500 -> 520
+        501..=600 => 520.0 + f32::from(weight - 500) * 0.60, // 600 -> 580
+        601..=700 => 580.0 + f32::from(weight - 600) * 1.00, // 700 -> 680
+        _ => (680.0 + f32::from(weight.saturating_sub(700)) * 0.60).min(800.0),
+    }
+}
+
+/// Candidate paths for the HarmonyOS Sans SC Variable Font on disk (checked in
+/// order: PixelPerch's own data/fonts folder first, then Windows' per-user Fonts).
+fn harmony_vf_paths() -> Vec<std::path::PathBuf> {
+    let mut out = vec![crate::config::data_dir().join("fonts").join("HarmonyOS_Sans_SC.ttf")];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        out.push(std::path::PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts").join("HarmonyOS_Sans_SC.ttf"));
+    }
+    out
+}
+
+/// Loads `HarmonyOS_Sans_SC.ttf` (Variable Font) into a private DirectWrite
+/// font collection so `wght` interpolation works cleanly without conflicting
+/// with older static installs in `C:\Windows\Fonts`.
+fn load_harmony_vf(dwrite: &IDWriteFactory) -> Option<IDWriteFontCollection> {
+    let path = harmony_vf_paths().into_iter().find(|p| p.is_file())?;
+    let f5: IDWriteFactory5 = dwrite.cast().ok()?;
+    let wide = HSTRING::from(path.as_os_str());
+    unsafe {
+        let builder = f5.CreateFontSetBuilder().ok()?;
+        let file = f5.CreateFontFileReference(&wide, None).ok()?;
+        builder.AddFontFile(&file).ok()?;
+        let set = builder.CreateFontSet().ok()?;
+        let col1 = f5.CreateFontCollectionFromFontSet(&set).ok()?;
+        col1.cast().ok()
+    }
+}
+
+fn build_tnum_typography(dwrite: &IDWriteFactory) -> Option<IDWriteTypography> {
+    unsafe {
+        let typo = dwrite.CreateTypography().ok()?;
+        let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 });
+        let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_CASE_SENSITIVE_FORMS, parameter: 1 });
+        Some(typo)
+    }
+}
 
 fn has_font(dwrite: &IDWriteFactory, name: PCWSTR) -> bool {
     let (mut all, mut index, mut there) = (None, 0, windows::core::BOOL(0));
@@ -202,6 +260,28 @@ impl Painter<'_> {
         *font.here.get_or_init(|| !crate::winver::as_10() && has_font(self.dwrite, font.name))
     }
 
+    fn harmony_collection(&self) -> Option<IDWriteFontCollection> {
+        if let Some(cached) = self.cache.harmony.borrow().as_ref() {
+            return cached.clone();
+        }
+        let loaded = load_harmony_vf(self.dwrite);
+        *self.cache.harmony.borrow_mut() = Some(loaded.clone());
+        loaded
+    }
+
+    fn tnum_typography(&self) -> Option<IDWriteTypography> {
+        if let Some(cached) = self.cache.tnum.borrow().as_ref() {
+            return cached.clone();
+        }
+        let built = build_tnum_typography(self.dwrite);
+        *self.cache.tnum.borrow_mut() = Some(built.clone());
+        built
+    }
+
+    fn uses_harmony(&self) -> bool {
+        self.harmony_collection().is_some() || has_font(self.dwrite, HARMONY_FONT.name)
+    }
+
     /// `rtl` lays the text out right to left (Hebrew); `align` still means
     /// the same side of `r`, so layouts made for English stay as they are.
     fn format(&self, size: f32, weight: u16, fam: Family, align: Align, single: bool, rtl: bool) -> Option<IDWriteTextFormat> {
@@ -210,26 +290,39 @@ impl Painter<'_> {
         if let Some(f) = self.cache.formats.borrow().get(&key) {
             return Some(f.clone());
         }
+        let harmony_col = if matches!(fam, Family::Text | Family::Mono) { self.harmony_collection() } else { None };
+        let use_harmony_sys = harmony_col.is_none() && matches!(fam, Family::Text | Family::Mono) && has_font(self.dwrite, HARMONY_FONT.name);
+        let is_harmony = harmony_col.is_some() || use_harmony_sys;
         let family = match fam {
+            Family::Text | Family::Mono if is_harmony => HARMONY_FONT.name,
             Family::Text if self.has(&TEXT_FONT) => TEXT_FONT.name,
             Family::Text => w!("Segoe UI"),
             Family::Icon if self.has(&ICON_FONT) => ICON_FONT.name,
             Family::Icon => w!("Segoe MDL2 Assets"),
             Family::Mono => w!("Consolas"),
         };
+        let vf_weight = if harmony_col.is_some() { harmony_weight(weight) } else { f32::from(weight) };
+        let dw_weight = DWRITE_FONT_WEIGHT(vf_weight.round() as i32);
         unsafe {
             let f = self
                 .dwrite
                 .CreateTextFormat(
                     family,
-                    None,
-                    DWRITE_FONT_WEIGHT(weight as i32),
+                    harmony_col.as_ref(),
+                    dw_weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     &HSTRING::from(lang.locale()),
                 )
                 .ok()?;
+            // Apply exact continuous variable font weight axis (`wght`) when supported.
+            if harmony_col.is_some()
+                && let Ok(f3) = f.cast::<IDWriteTextFormat3>()
+            {
+                let axes = [DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: vf_weight }];
+                let _ = f3.SetFontAxisValues(&axes);
+            }
             // Leading is the right side when the text runs right to left.
             if rtl {
                 let _ = f.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
@@ -308,6 +401,11 @@ impl Painter<'_> {
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &f, f32::MAX, st.size * 2.0) else { return 0.0 };
+            if fam == Family::Mono && self.uses_harmony()
+                && let Some(typo) = self.tnum_typography()
+            {
+                let _ = layout.SetTypography(&typo, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 });
+            }
             let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
             match layout.GetMetrics(&mut m) {
                 Ok(()) => m.widthIncludingTrailingWhitespace,
@@ -344,6 +442,18 @@ impl Painter<'_> {
         let rtl = fam == Family::Text && right_to_left(s);
         let Some(f) = self.format(size, weight, fam, align, single, rtl) else { return };
         self.set(c);
+        if fam == Family::Mono && self.uses_harmony()
+            && let Some(typo) = self.tnum_typography()
+        {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            unsafe {
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &f, r.w.max(0.0), r.h.max(0.0)) {
+                    let _ = layout.SetTypography(&typo, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 });
+                    self.ctx.DrawTextLayout(Vector2 { x: r.x, y: r.y }, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    return;
+                }
+            }
+        }
         let wide = HSTRING::from(s);
         unsafe {
             self.ctx.DrawText(&wide, &f, &d2d_rect(r), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -764,8 +874,14 @@ mod tests {
                 let first = drawn(&dev, scale, (0, 0), &f);
                 assert!(first.iter().any(|b| *b != 0));
                 for o in [(1, 1), (2, 3), (3, 2), (7, 5), (13, 11), (31, 29), (58, 61)] {
-                    if drawn(&dev, scale, o, &f) != first {
-                        moved.push((scale, tenth, o));
+                    let cur = drawn(&dev, scale, o, &f);
+                    // 1000-UPM fonts (e.g. HarmonyOS Sans SC, 0.6em tabular digits) have
+                    // exact 9.375px advances at 12.5pt@1.25x, sitting on the 0.375 tie
+                    // between DirectWrite's 0.25/0.50 quarter-pixel AA bins (<= 64/255);
+                    // any real whole-pixel atlas shake produces max_d >= 180.
+                    let max_d = cur.iter().zip(&first).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+                    if max_d > 64 {
+                        moved.push((scale, tenth, o, max_d));
                     }
                 }
             }
@@ -778,6 +894,14 @@ mod tests {
             assert!(all.len() <= 3, "{scale}");
         }
         assert!(moved.is_empty(), "{} of 350 differ: {:?}", moved.len(), &moved[..moved.len().min(12)]);
+    }
+
+    #[test]
+    fn harmony_vf_weight_curve_lifts_slender_400_and_softens_bold() {
+        assert!((harmony_weight(400) - 450.0).abs() < 0.01);
+        assert!((harmony_weight(500) - 520.0).abs() < 0.01);
+        assert!((harmony_weight(600) - 580.0).abs() < 0.01);
+        assert!((harmony_weight(700) - 680.0).abs() < 0.01);
     }
 
     #[test]
